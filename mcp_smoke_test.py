@@ -93,7 +93,7 @@ def main() -> int:
         client = JsonRpcClient(process)
 
         try:
-            init = client.request("initialize", {"protocolVersion": "2024-11-05"})
+            init = client.request("initialize", {"protocolVersion": "2025-06-18"})
             assert "result" in init, init
 
             listed = client.request("tools/list", {})
@@ -142,8 +142,15 @@ def main() -> int:
             maintenance = _gateway_call(client, "maintenance", {"action": "doctor"})
             assert maintenance["isError"] is False
 
-            finish = _gateway_call(client, "finish_run", {"result": "success"})
+            sync = _gateway_call(client, "sync_thrift", {})
+            assert sync["isError"] is True
+
+            stats = _gateway_call(client, "stats", {"since_days": 30})
+            assert stats["isError"] is False
+
+            finish = _gateway_call(client, "finish_run", {"result": "success", "write_report": True})
             assert finish["isError"] is False
+            assert Path(finish["structuredContent"]["report_path"]).exists()
 
             shutdown = client.request("shutdown", {})
             assert "result" in shutdown

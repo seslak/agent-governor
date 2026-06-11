@@ -42,3 +42,20 @@ Each profile defines limits and requirement toggles:
 - `ask_user_threshold_pct`
 
 Profiles with `allow_edit=false` and zero change budgets are intentionally read-only and escalate risk if edits are detected.
+# Custom profiles
+
+Create `state/governor/profiles.json` with:
+
+```json
+{
+  "profiles": {
+    "my_profile": {
+      "base": "small_patch",
+      "max_tool_calls": 12,
+      "max_run_minutes": 30
+    }
+  }
+}
+```
+
+Partial overrides inherit from `base` and shadow built-in names when the file is present.

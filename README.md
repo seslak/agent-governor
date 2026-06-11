@@ -50,17 +50,25 @@ python -m agent_governor profiles
 python -m agent_governor doctor
 python -m agent_governor version
 python -m agent_governor start --task "..." --profile small_patch
+python -m agent_governor start --task "..." --profile small_patch --allow-parallel
 python -m agent_governor event --kind tool_call --data '{"tool":"thrift.file_window","path":"README.md"}'
+python -m agent_governor event --kind tool_call --run-id "<run_id>" --data '{"tool":"thrift.file_window","path":"README.md"}'
 python -m agent_governor record-test --command "python -m unittest" --exit-code 0 --summary "ok"
 python -m agent_governor check-budget
+python -m agent_governor check-budget --read-only
 python -m agent_governor patch-check
 python -m agent_governor status
-python -m agent_governor finish --status success
+python -m agent_governor status --read-only
+python -m agent_governor finish --status success --report
 python -m agent_governor finish --result success
+python -m agent_governor sync-thrift
+python -m agent_governor stats --since-days 30
 python -m agent_governor reset --yes
 ```
 
 `finish --result` is an alias for `finish --status`. If both are provided, they must match.
+
+`status --read-only` and `check-budget --read-only` pass `record_check=false` through the shared service layer and MCP gateway. Use them for passive polling that must not bump governance counters, mutate run decisions, or create diagnostic stability rows.
 
 ## MCP server
 
@@ -102,6 +110,8 @@ python -m agent_governor reset --yes
 - `search_events`
 - `get_event`
 - `maintenance`
+- `sync_thrift`
+- `stats`
 
 ### Maintenance action values
 
@@ -111,11 +121,37 @@ python -m agent_governor reset --yes
 - `close_stale_runs_apply` (requires `confirm=true`)
 - `prune_old_events_dry_run`
 - `prune_old_events_apply` (requires `confirm=true`)
+- `prune_old_runs_dry_run`
+- `prune_old_runs_apply` (requires `confirm=true`)
 - `export_jsonl`
+
+### Query params
+
+- `get_run(include_events=true)` accepts `events_limit` (default 200, max 2000)
+- `recent_runs`, `recent_events`, `search_runs`, and `search_events` accept `offset`
+- run-scoped actions accept optional `run_id`
+
+### PowerShell quoting
+
+Use single quotes around the outer JSON payload:
+
+```powershell
+python -m agent_governor event --kind tool_call --data '{"tool":"thrift.file_window","path":"README.md","detail":"x,y"}'
+```
+
+## Suite integration
+
+- Set `AGENT_SUITE_SESSION_ID` for Governor run/session correlation.
+- Set `THRIFT_SESSION_ID=$AGENT_SUITE_SESSION_ID` in the same client config so `sync_thrift` can match both time window and session id.
+- `sync_thrift` imports thrift `economy_events` from `THRIFT_SQLITE_FILE` or `state/thrift/thrift.sqlite`.
+- The `thrift_sqlite` tool argument is bounded to the governor root, while `THRIFT_SQLITE_FILE` is treated as trusted user configuration and is not root-bounded.
+- `finish --report` writes a Markdown run summary under `state/governor/reports/`.
 
 ## Run ledger model
 
 Governor stores run metadata in `runs` and run chronology in `run_events`, with normalized `run_tests` and `run_patches` tables. Searches use FTS5 when available and fall back to `LIKE` queries otherwise.
+
+Exports from `maintenance(action="export_jsonl")` are restricted to paths inside the governor root.
 
 ## Running tests
 

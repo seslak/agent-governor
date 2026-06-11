@@ -18,12 +18,15 @@ from .service import (
     finish_run_data,
     init_state,
     list_profiles_data,
+    maintenance_data,
     patch_check_data,
     record_event_data,
     record_test_data,
     reset_run_data,
+    stats_data,
     start_run_data,
     status_data,
+    sync_thrift_data,
     version_data,
 )
 
@@ -91,21 +94,6 @@ def _parse_json_object(raw: str) -> Dict[str, Any]:
     try:
         value = ast.literal_eval(raw)
     except (ValueError, SyntaxError) as exc:
-        compact = raw.strip()
-        if compact.startswith("{") and compact.endswith("}") and ":" in compact:
-            inner = compact[1:-1].strip()
-            if inner:
-                parsed: Dict[str, Any] = {}
-                for part in inner.split(","):
-                    if ":" not in part:
-                        raise ValueError("Invalid JSON object payload") from exc
-                    key, val = part.split(":", 1)
-                    key = key.replace("\\", "").strip().strip("'\"")
-                    val = val.replace("\\", "").strip().strip("'\"")
-                    if not key:
-                        raise ValueError("Invalid JSON object payload") from exc
-                    parsed[key] = val
-                return parsed
         raise ValueError("Invalid JSON object payload") from exc
     if not isinstance(value, dict):
         raise ValueError("Decoded value is not a JSON object")
@@ -144,6 +132,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             profile_name=args.profile,
             force=False,
             enforce_no_active=False,
+            allow_parallel=bool(args.allow_parallel),
         )
     except GovernorServiceError as exc:
         return _emit_service_error("start", exc)
@@ -161,7 +150,7 @@ def cmd_event(args: argparse.Namespace) -> int:
     except ValueError as exc:
         return _emit_error("event", "invalid_event_data", "Invalid JSON for --data: {0}".format(exc))
     try:
-        payload = record_event_data(Path.cwd(), kind=args.kind, data=data)
+        payload = record_event_data(Path.cwd(), kind=args.kind, data=data, run_id=args.run_id)
     except GovernorServiceError as exc:
         return _emit_service_error("event", exc)
     return _emit_ok("event", **payload)
@@ -175,6 +164,7 @@ def cmd_record_test(args: argparse.Namespace) -> int:
             exit_code=args.exit_code,
             duration_seconds=args.duration,
             summary=args.summary,
+            run_id=args.run_id,
         )
     except GovernorServiceError as exc:
         return _emit_service_error("record-test", exc)
@@ -184,25 +174,23 @@ def cmd_record_test(args: argparse.Namespace) -> int:
 def cmd_patch_check(args: argparse.Namespace) -> int:
     del args
     try:
-        payload = patch_check_data(Path.cwd(), include_diff=False)
+        payload = patch_check_data(Path.cwd(), include_diff=False, run_id=args.run_id)
     except GovernorServiceError as exc:
         return _emit_service_error("patch-check", exc)
     return _emit_ok("patch-check", **payload)
 
 
 def cmd_check_budget(args: argparse.Namespace) -> int:
-    del args
     try:
-        payload = check_budget_data(Path.cwd())
+        payload = check_budget_data(Path.cwd(), run_id=args.run_id, record_check=not bool(args.read_only))
     except GovernorServiceError as exc:
         return _emit_service_error("check-budget", exc)
     return _emit_ok("check-budget", **payload)
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    del args
     try:
-        payload = status_data(Path.cwd())
+        payload = status_data(Path.cwd(), run_id=args.run_id, record_check=not bool(args.read_only))
     except GovernorServiceError as exc:
         return _emit_service_error("status", exc)
     return _emit_ok("status", **payload)
@@ -210,7 +198,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_finish(args: argparse.Namespace) -> int:
     try:
-        payload = finish_run_data(Path.cwd(), status=args.status, result=args.result)
+        payload = finish_run_data(Path.cwd(), status=args.status, result=args.result, run_id=args.run_id, write_report=bool(args.report))
     except GovernorServiceError as exc:
         return _emit_service_error("finish", exc)
     return _emit_ok("finish", **payload)
@@ -222,6 +210,22 @@ def cmd_reset(args: argparse.Namespace) -> int:
     except GovernorServiceError as exc:
         return _emit_service_error("reset", exc)
     return _emit_ok("reset", **payload)
+
+
+def cmd_sync_thrift(args: argparse.Namespace) -> int:
+    try:
+        payload = sync_thrift_data(Path.cwd(), run_id=args.run_id, thrift_sqlite=args.thrift_sqlite)
+    except GovernorServiceError as exc:
+        return _emit_service_error("sync-thrift", exc)
+    return _emit_ok("sync-thrift", **payload)
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    try:
+        payload = stats_data(Path.cwd(), since_days=args.since_days)
+    except GovernorServiceError as exc:
+        return _emit_service_error("stats", exc)
+    return _emit_ok("stats", **payload)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -244,11 +248,13 @@ def build_parser() -> argparse.ArgumentParser:
     start_p = sub.add_parser("start", help="Start a new run")
     start_p.add_argument("--task", required=True)
     start_p.add_argument("--profile", required=True)
+    start_p.add_argument("--allow-parallel", action="store_true")
     start_p.set_defaults(func=cmd_start)
 
     event_p = sub.add_parser("event", help="Append event to current run")
     event_p.add_argument("--kind", required=True)
     event_p.add_argument("--data", required=True, nargs="+")
+    event_p.add_argument("--run-id", default=None)
     event_p.set_defaults(func=cmd_event)
 
     test_p = sub.add_parser("record-test", help="Record test run event")
@@ -256,25 +262,42 @@ def build_parser() -> argparse.ArgumentParser:
     test_p.add_argument("--exit-code", required=True, type=int)
     test_p.add_argument("--duration", type=float, default=None)
     test_p.add_argument("--summary", default="")
+    test_p.add_argument("--run-id", default=None)
     test_p.set_defaults(func=cmd_record_test)
 
     patch_p = sub.add_parser("patch-check", help="Evaluate git diff against profile")
+    patch_p.add_argument("--run-id", default=None)
     patch_p.set_defaults(func=cmd_patch_check)
 
     budget_p = sub.add_parser("check-budget", help="Compute budget usage and decision")
+    budget_p.add_argument("--run-id", default=None)
+    budget_p.add_argument("--read-only", action="store_true")
     budget_p.set_defaults(func=cmd_check_budget)
 
     status_p = sub.add_parser("status", help="Print run status and policy decision")
+    status_p.add_argument("--run-id", default=None)
+    status_p.add_argument("--read-only", action="store_true")
     status_p.set_defaults(func=cmd_status)
 
     finish_p = sub.add_parser("finish", help="Finish and archive current run")
     finish_p.add_argument("--status", choices=STATUS_CHOICES)
     finish_p.add_argument("--result", choices=STATUS_CHOICES)
+    finish_p.add_argument("--run-id", default=None)
+    finish_p.add_argument("--report", action="store_true")
     finish_p.set_defaults(func=cmd_finish)
 
     reset_p = sub.add_parser("reset", help="Remove current run file")
     reset_p.add_argument("--yes", action="store_true")
     reset_p.set_defaults(func=cmd_reset)
+
+    sync_p = sub.add_parser("sync-thrift", help="Import thrift telemetry into the active run")
+    sync_p.add_argument("--run-id", default=None)
+    sync_p.add_argument("--thrift-sqlite", default=None)
+    sync_p.set_defaults(func=cmd_sync_thrift)
+
+    stats_p = sub.add_parser("stats", help="Aggregate run statistics")
+    stats_p.add_argument("--since-days", type=int, default=30)
+    stats_p.set_defaults(func=cmd_stats)
 
     return parser
 

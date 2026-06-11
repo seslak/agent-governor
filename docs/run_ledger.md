@@ -36,3 +36,8 @@ Search behavior:
 
 - Uses FTS5 virtual tables when available.
 - Falls back to `LIKE` queries when FTS5 is unavailable.
+# Retention
+
+- `prune_old_events_*` removes old run events and cleans matching FTS rows.
+- `prune_old_runs_*` removes finished runs and cascades through events, tests, patches, diagnostic state, and FTS tables.
+- Active runs are never pruned by run-retention actions.

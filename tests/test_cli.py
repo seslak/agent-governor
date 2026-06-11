@@ -1,5 +1,6 @@
 import io
 import json
+import io
 import os
 import sys
 import tempfile
@@ -108,6 +109,24 @@ class CliTests(unittest.TestCase):
             finish_payload = _parse_json(out_finish)
             self.assertEqual(finish_payload["status"], "success")
 
+    def test_event_data_nested_json_parses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            run_cli(["start", "--task", "task", "--profile", "small_patch"], cwd)
+            code, out, _ = run_cli(["event", "--kind", "tool_call", "--data", '{"a":{"b":1},"s":"x,y"}'], cwd)
+            self.assertEqual(code, 0)
+            payload = _parse_json(out)
+            self.assertTrue(payload["appended"])
+
+    def test_event_data_invalid_json_errors_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            run_cli(["start", "--task", "task", "--profile", "small_patch"], cwd)
+            code, _, err = run_cli(["event", "--kind", "tool_call", "--data", "{bad"], cwd)
+            self.assertEqual(code, 2)
+            payload = _parse_json(err)
+            self.assertEqual(payload["error"], "invalid_event_data")
+
     def test_reset_requires_yes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path(tmp)
@@ -123,6 +142,17 @@ class CliTests(unittest.TestCase):
             payload_ok = _parse_json(out_ok)
             self.assertTrue(payload_ok["ok"])
             self.assertTrue(payload_ok["reset"])
+
+    def test_status_and_budget_read_only_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            run_cli(["start", "--task", "task", "--profile", "small_patch"], cwd)
+            code_status, out_status, _ = run_cli(["status", "--read-only"], cwd)
+            code_budget, out_budget, _ = run_cli(["check-budget", "--read-only"], cwd)
+            self.assertEqual(code_status, 0)
+            self.assertEqual(code_budget, 0)
+            self.assertTrue(_parse_json(out_status)["read_only"])
+            self.assertTrue(_parse_json(out_budget)["read_only"])
 
 
 if __name__ == "__main__":

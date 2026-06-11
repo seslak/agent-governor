@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, dataclass
-from typing import Dict, List
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,7 @@ class BudgetProfile:
     require_memory_write: bool
     warn_threshold_pct: int
     ask_user_threshold_pct: int
+    max_run_minutes: int
 
 
 _PROFILE_ORDER = [
@@ -72,6 +75,7 @@ _PROFILE_DEFINITIONS: Dict[str, Dict[str, object]] = {
         "require_memory_write": False,
         "warn_threshold_pct": 75,
         "ask_user_threshold_pct": 90,
+        "max_run_minutes": 30,
     },
     "analysis": {
         "max_tool_calls": 24,
@@ -94,6 +98,7 @@ _PROFILE_DEFINITIONS: Dict[str, Dict[str, object]] = {
         "require_memory_write": False,
         "warn_threshold_pct": 75,
         "ask_user_threshold_pct": 90,
+        "max_run_minutes": 45,
     },
     "documentation_read": {
         "max_tool_calls": 18,
@@ -116,6 +121,7 @@ _PROFILE_DEFINITIONS: Dict[str, Dict[str, object]] = {
         "require_memory_write": False,
         "warn_threshold_pct": 75,
         "ask_user_threshold_pct": 90,
+        "max_run_minutes": 30,
     },
     "documentation_write": {
         "max_tool_calls": 24,
@@ -138,6 +144,7 @@ _PROFILE_DEFINITIONS: Dict[str, Dict[str, object]] = {
         "require_memory_write": False,
         "warn_threshold_pct": 75,
         "ask_user_threshold_pct": 90,
+        "max_run_minutes": 45,
     },
     "data_intake": {
         "max_tool_calls": 26,
@@ -160,6 +167,7 @@ _PROFILE_DEFINITIONS: Dict[str, Dict[str, object]] = {
         "require_memory_write": True,
         "warn_threshold_pct": 75,
         "ask_user_threshold_pct": 90,
+        "max_run_minutes": 60,
     },
     "tiny_fix": {
         "max_tool_calls": 10,
@@ -182,6 +190,7 @@ _PROFILE_DEFINITIONS: Dict[str, Dict[str, object]] = {
         "require_memory_write": False,
         "warn_threshold_pct": 75,
         "ask_user_threshold_pct": 90,
+        "max_run_minutes": 20,
     },
     "small_patch": {
         "max_tool_calls": 20,
@@ -204,6 +213,7 @@ _PROFILE_DEFINITIONS: Dict[str, Dict[str, object]] = {
         "require_memory_write": True,
         "warn_threshold_pct": 75,
         "ask_user_threshold_pct": 90,
+        "max_run_minutes": 45,
     },
     "medium_refactor": {
         "max_tool_calls": 34,
@@ -226,6 +236,7 @@ _PROFILE_DEFINITIONS: Dict[str, Dict[str, object]] = {
         "require_memory_write": True,
         "warn_threshold_pct": 75,
         "ask_user_threshold_pct": 90,
+        "max_run_minutes": 90,
     },
     "feature_work": {
         "max_tool_calls": 44,
@@ -248,6 +259,7 @@ _PROFILE_DEFINITIONS: Dict[str, Dict[str, object]] = {
         "require_memory_write": True,
         "warn_threshold_pct": 75,
         "ask_user_threshold_pct": 90,
+        "max_run_minutes": 150,
     },
     "architecture_review": {
         "max_tool_calls": 28,
@@ -270,6 +282,7 @@ _PROFILE_DEFINITIONS: Dict[str, Dict[str, object]] = {
         "require_memory_write": True,
         "warn_threshold_pct": 75,
         "ask_user_threshold_pct": 90,
+        "max_run_minutes": 60,
     },
     "debug_failure": {
         "max_tool_calls": 32,
@@ -292,6 +305,7 @@ _PROFILE_DEFINITIONS: Dict[str, Dict[str, object]] = {
         "require_memory_write": True,
         "warn_threshold_pct": 75,
         "ask_user_threshold_pct": 90,
+        "max_run_minutes": 90,
     },
     "test_work": {
         "max_tool_calls": 28,
@@ -314,6 +328,7 @@ _PROFILE_DEFINITIONS: Dict[str, Dict[str, object]] = {
         "require_memory_write": False,
         "warn_threshold_pct": 75,
         "ask_user_threshold_pct": 90,
+        "max_run_minutes": 60,
     },
     "exploratory_work": {
         "max_tool_calls": 36,
@@ -336,6 +351,7 @@ _PROFILE_DEFINITIONS: Dict[str, Dict[str, object]] = {
         "require_memory_write": True,
         "warn_threshold_pct": 75,
         "ask_user_threshold_pct": 90,
+        "max_run_minutes": 120,
     },
     "general_work": {
         "max_tool_calls": 30,
@@ -358,6 +374,7 @@ _PROFILE_DEFINITIONS: Dict[str, Dict[str, object]] = {
         "require_memory_write": True,
         "warn_threshold_pct": 75,
         "ask_user_threshold_pct": 90,
+        "max_run_minutes": 120,
     },
     "maintenance_work": {
         "max_tool_calls": 80,
@@ -380,6 +397,7 @@ _PROFILE_DEFINITIONS: Dict[str, Dict[str, object]] = {
         "require_memory_write": False,
         "warn_threshold_pct": 75,
         "ask_user_threshold_pct": 90,
+        "max_run_minutes": 240,
     },
     "supervised_work": {
         "max_tool_calls": 26,
@@ -402,6 +420,7 @@ _PROFILE_DEFINITIONS: Dict[str, Dict[str, object]] = {
         "require_memory_write": True,
         "warn_threshold_pct": 70,
         "ask_user_threshold_pct": 85,
+        "max_run_minutes": 60,
     },
 }
 
@@ -414,17 +433,24 @@ def _build_profile(name: str) -> BudgetProfile:
 _PROFILES: Dict[str, BudgetProfile] = {name: _build_profile(name) for name in _PROFILE_ORDER}
 
 
-def get_budget_profile(name: str) -> BudgetProfile:
+def get_budget_profile(name: str, overrides: Optional[Dict[str, BudgetProfile]] = None) -> BudgetProfile:
     """Return a predefined budget profile by name."""
+    if overrides and name in overrides:
+        return overrides[name]
     try:
         return _PROFILES[name]
     except KeyError as exc:
         raise ValueError("Unknown budget profile: {0}".format(name)) from exc
 
 
-def list_budget_profiles() -> List[str]:
+def list_budget_profiles(overrides: Optional[Dict[str, BudgetProfile]] = None) -> List[str]:
     """List available budget profile names in deterministic order."""
-    return list(_PROFILE_ORDER)
+    names = list(_PROFILE_ORDER)
+    if overrides:
+        for name in sorted(overrides.keys()):
+            if name not in names:
+                names.append(name)
+    return names
 
 
 def budget_profile_to_dict(profile: BudgetProfile) -> Dict[str, object]:
@@ -456,4 +482,33 @@ def budget_profile_from_dict(data: Dict[str, object]) -> BudgetProfile:
         require_memory_write=bool(data.get("require_memory_write", False)),
         warn_threshold_pct=int(data.get("warn_threshold_pct", 75)),
         ask_user_threshold_pct=int(data.get("ask_user_threshold_pct", 90)),
+        max_run_minutes=int(data.get("max_run_minutes", 0)),
     )
+
+
+def load_profile_overrides(path: Path) -> Tuple[Dict[str, BudgetProfile], Dict[str, str]]:
+    profiles: Dict[str, BudgetProfile] = {}
+    errors: Dict[str, str] = {}
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("profiles config must be a JSON object")
+    payload = raw.get("profiles", {})
+    if not isinstance(payload, dict):
+        raise ValueError("profiles must be an object")
+    for name, value in payload.items():
+        profile_name = str(name).strip()
+        if not profile_name:
+            continue
+        if not isinstance(value, dict):
+            errors[profile_name] = "profile definition must be an object"
+            continue
+        try:
+            base_name = str(value.get("base", "general_work") or "general_work")
+            base_profile = profiles.get(base_name) or _PROFILES[base_name]
+            merged = budget_profile_to_dict(base_profile)
+            merged.update(value)
+            merged["name"] = profile_name
+            profiles[profile_name] = budget_profile_from_dict(merged)
+        except Exception as exc:
+            errors[profile_name] = str(exc)
+    return profiles, errors

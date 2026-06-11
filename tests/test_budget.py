@@ -59,6 +59,12 @@ class BudgetTests(unittest.TestCase):
         restored = budget_profile_from_dict(payload)
         self.assertEqual(profile, restored)
 
+    def test_profile_dict_without_max_run_minutes_still_deserializes(self) -> None:
+        payload = budget_profile_to_dict(get_budget_profile("feature_work"))
+        payload.pop("max_run_minutes", None)
+        restored = budget_profile_from_dict(payload)
+        self.assertEqual(restored.max_run_minutes, 0)
+
     def test_maintenance_work_core_flags(self) -> None:
         profile = get_budget_profile("maintenance_work")
         self.assertTrue(profile.allow_execute)

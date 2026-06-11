@@ -19,7 +19,7 @@ from agent_governor.test_report import summarize_tests
 
 
 def main() -> int:
-    assert agent_governor.__version__ == "0.5.1"
+    assert agent_governor.__version__ == "0.8.2"
 
     profile = get_budget_profile("small_patch")
     ledger = new_run("smoke task", profile.name)

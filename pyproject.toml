@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-governor"
-version = "0.5.1"
+version = "0.8.2"
 description = "Deterministic governance layer for local coding agents"
 readme = "README.md"
 requires-python = ">=3.9"

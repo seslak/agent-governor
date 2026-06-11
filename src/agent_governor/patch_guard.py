@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -30,6 +31,13 @@ class PatchGuardResult:
 
 
 def _file_from_diff_header(line: str) -> Optional[str]:
+    if '"' in line:
+        quoted = re.findall(r'"([^"]+)"', line)
+        if len(quoted) >= 2:
+            target = quoted[1]
+            if target.startswith("b/"):
+                target = target[2:]
+            return target
     parts = line.strip().split()
     if len(parts) < 4:
         return None
@@ -68,7 +76,7 @@ def analyze_unified_diff(diff_text: str) -> PatchStats:
                 files.append(parsed)
             continue
 
-        if line.startswith("+++") or line.startswith("---"):
+        if line.startswith("+++ ") or line.startswith("--- "):
             continue
 
         if line.startswith("+"):
@@ -172,16 +180,64 @@ def evaluate_patch(stats: PatchStats, profile: BudgetProfile) -> PatchGuardResul
 
 def get_git_diff(root: Path) -> str:
     """Return unified diff from git repository root; empty string when unavailable."""
+    commands = [
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "core.fsmonitor=false",
+            "diff",
+            "HEAD",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=0",
+        ],
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "core.fsmonitor=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=0",
+        ],
+    ]
+    completed = None
+    for argv in commands:
+        try:
+            completed = subprocess.run(
+                argv,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        except OSError:
+            return ""
+        if completed.returncode == 0:
+            return completed.stdout or ""
+    return ""
+
+
+def get_untracked_files(root: Path) -> List[str]:
     try:
         completed = subprocess.run(
-            ["git", "-C", str(root), "diff", "--unified=0"],
+            [
+                "git",
+                "-C",
+                str(root),
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+            ],
             check=False,
             capture_output=True,
             text=True,
         )
     except OSError:
-        return ""
-
+        return []
     if completed.returncode != 0:
-        return ""
-    return completed.stdout or ""
+        return []
+    return [line.strip() for line in (completed.stdout or "").splitlines() if line.strip()]

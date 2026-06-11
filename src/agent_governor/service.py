@@ -13,7 +13,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .budget import budget_profile_to_dict, get_budget_profile, list_budget_profiles
+from . import __version__ as _PACKAGE_VERSION
+from .budget import (
+    budget_profile_to_dict,
+    get_budget_profile,
+    list_budget_profiles,
+    load_profile_overrides,
+)
 from .ledger import (
     RunEvent,
     RunLedger,
@@ -31,9 +37,11 @@ from .ledger import (
     upsert_event_fts,
     upsert_run_fts,
 )
-from .patch_guard import PatchStats, analyze_unified_diff, evaluate_patch, get_git_diff
+from .patch_guard import PatchStats, analyze_unified_diff, evaluate_patch, get_git_diff, get_untracked_files
 from .policy import compute_budget_usage, evaluate_budget, evaluate_run
+from .taxonomy import looks_like_edit, looks_like_execute, looks_like_file_read, looks_like_path, namespace_and_action
 from .test_report import make_test_run, summarize_tests, test_run_to_dict, test_summary_to_dict
+from .thrift_sync import load_thrift_events
 from .utils import make_run_id, utc_now_iso
 
 STATUS_CHOICES = ("success", "failed", "stopped", "abandoned")
@@ -77,6 +85,19 @@ _RUN_COUNTER_COLUMNS = {
     "warning_count",
     "error_count",
 }
+_RUN_FIELD_COLUMNS = {
+    "status",
+    "decision",
+    "risk_level",
+    "finished_at",
+    "duration_ms",
+    "final_summary",
+    "files_changed_count",
+    "lines_added",
+    "lines_deleted",
+    "warning_count",
+}
+_PROFILE_OVERRIDES_CACHE: Dict[str, Tuple[Tuple[float, int], Dict[str, Any]]] = {}
 
 
 class GovernorServiceError(Exception):
@@ -127,6 +148,13 @@ def _event_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
     return payload
 
 
+def _run_session_id(payload: Dict[str, Any]) -> str:
+    data = payload.get("data")
+    if isinstance(data, dict):
+        return str(data.get("session_id") or "")
+    return ""
+
+
 def _compact_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "run_id": payload.get("run_id", ""),
@@ -147,33 +175,6 @@ def _compact_run(payload: Dict[str, Any]) -> Dict[str, Any]:
         "warning_count": int(payload.get("warning_count", 0) or 0),
         "error_count": int(payload.get("error_count", 0) or 0),
     }
-
-
-def _namespace_and_action(tool_name: str) -> Tuple[str, str]:
-    raw = str(tool_name or "").strip()
-    if "." in raw:
-        ns, action = raw.split(".", 1)
-        return ns.strip().lower(), action.strip().lower()
-    lowered = raw.lower()
-    for prefix in ("nexus_", "thrift_", "mnemo_", "router_", "governor_"):
-        if lowered.startswith(prefix):
-            return prefix[:-1], lowered[len(prefix) :]
-    return "", lowered
-
-
-def _looks_like_file_read(action: str) -> bool:
-    action = action.lower()
-    return any(token in action for token in ("file_window", "read", "grep", "search", "find", "list"))
-
-
-def _looks_like_edit(action: str) -> bool:
-    action = action.lower()
-    return any(token in action for token in ("edit", "patch", "write", "apply"))
-
-
-def _looks_like_execute(action: str) -> bool:
-    action = action.lower()
-    return any(token in action for token in ("exec", "shell", "command", "run", "test"))
 
 
 def _salience_flag(namespace: str, action: str, tool_name: str, event_type: str) -> bool:
@@ -199,11 +200,58 @@ def _hash_text(value: str) -> str:
     return hashlib.sha1(value.encode("utf-8")).hexdigest()
 
 
-def _require_profile(name: str) -> Any:
+def _require_profile(name: str, root: Optional[Path] = None) -> Any:
     try:
-        return get_budget_profile(name)
+        overrides = _profile_overrides(root or Path.cwd())[0]
+        return get_budget_profile(name, overrides=overrides)
     except ValueError as exc:
         raise GovernorServiceError("invalid_profile", str(exc), details={"profile": name}) from exc
+
+
+def _profiles_config_path(root: Path) -> Path:
+    raw = os.environ.get("AGENT_GOVERNOR_PROFILES", "").strip()
+    if not raw:
+        return default_state_dir(root) / "profiles.json"
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return candidate.resolve()
+    return (root / candidate).resolve()
+
+
+def _profile_overrides(root: Path) -> Tuple[Dict[str, Any], Dict[str, str], Path]:
+    path = _profiles_config_path(root)
+    if not path.exists():
+        return {}, {}, path
+    try:
+        stat = path.stat()
+    except OSError:
+        return {}, {}, path
+    key = str(path)
+    cached = _PROFILE_OVERRIDES_CACHE.get(key)
+    signature = (stat.st_mtime, int(stat.st_size))
+    if cached and cached[0] == signature:
+        payload = cached[1]
+        return dict(payload["profiles"]), dict(payload["errors"]), path
+    profiles, errors = load_profile_overrides(path)
+    _PROFILE_OVERRIDES_CACHE[key] = (signature, {"profiles": dict(profiles), "errors": dict(errors)})
+    return profiles, errors, path
+
+
+def _resolve_export_path(root: Path, raw: Optional[str]) -> Path:
+    if not raw:
+        return run_archive_path(root)
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    resolved = candidate.resolve()
+    root_resolved = root.resolve()
+    if resolved != root_resolved and root_resolved not in resolved.parents:
+        raise GovernorServiceError(
+            "export_path_outside_root",
+            "export_path must resolve inside the governor root.",
+            details={"export_path": str(resolved), "root": str(root_resolved)},
+        )
+    return resolved
 
 
 def _resolve_finish_status(status: Optional[str], result: Optional[str]) -> str:
@@ -243,6 +291,19 @@ def _require_run_row(conn: sqlite3.Connection, run_id: str) -> sqlite3.Row:
     return row
 
 
+def _resolve_target_run_row(conn: sqlite3.Connection, run_id: Optional[str]) -> sqlite3.Row:
+    if run_id:
+        row = _require_run_row(conn, run_id)
+        if str(row["status"]) != "active":
+            raise GovernorServiceError(
+                "run_not_active",
+                "Run {0} is not active.".format(run_id),
+                details={"run_id": run_id, "status": str(row["status"])},
+            )
+        return row
+    return _require_active_run_row(conn)
+
+
 def _next_event_seq(conn: sqlite3.Connection, run_id: str) -> int:
     row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM run_events WHERE run_id = ?", (run_id,)).fetchone()
     return int(row["max_seq"] or 0) + 1 if row else 1
@@ -269,6 +330,9 @@ def _set_run_fields(conn: sqlite3.Connection, run_id: str, fields: Dict[str, Any
     if not fields:
         return
     payload = dict(fields)
+    for key in payload.keys():
+        if key not in _RUN_FIELD_COLUMNS:
+            raise GovernorServiceError("internal_error", "Unknown run field: {0}".format(key))
     payload["updated_at"] = utc_now_iso()
     parts = ["{0}=?".format(key) for key in payload.keys()]
     values = list(payload.values())
@@ -303,49 +367,60 @@ def _insert_event(
     data: Dict[str, Any],
 ) -> str:
     event_id = make_run_id()
-    seq = _next_event_seq(conn, run_id)
     ts = utc_now_iso()
     salience_text = _build_salience_text(tool_name, target, result_summary, error_message)
-    conn.execute(
-        """
-        INSERT INTO run_events(
-          event_id, run_id, seq, ts, namespace, action, tool_name, event_type,
-          target, path, symbol, query_text, params_summary, result_summary,
-          success, decision, risk_level, est_tokens, result_size, input_hash,
-          output_hash, duration_ms, error_code, error_message, salience_text,
-          include_in_salience, data_json
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        """,
-        (
-            event_id,
-            run_id,
-            seq,
-            ts,
-            namespace,
-            action,
-            tool_name,
-            event_type,
-            target,
-            path,
-            symbol,
-            query_text,
-            params_summary,
-            result_summary,
-            bool_to_int(success),
-            decision,
-            risk_level,
-            int(est_tokens or 0),
-            int(result_size or 0),
-            input_hash,
-            output_hash,
-            int(duration_ms) if duration_ms is not None else None,
-            error_code,
-            error_message,
-            salience_text,
-            bool_to_int(include_in_salience),
-            to_json_text(data),
-        ),
+    params = (
+        event_id,
+        run_id,
+        0,
+        ts,
+        namespace,
+        action,
+        tool_name,
+        event_type,
+        target,
+        path,
+        symbol,
+        query_text,
+        params_summary,
+        result_summary,
+        bool_to_int(success),
+        decision,
+        risk_level,
+        int(est_tokens or 0),
+        int(result_size or 0),
+        input_hash,
+        output_hash,
+        int(duration_ms) if duration_ms is not None else None,
+        error_code,
+        error_message,
+        salience_text,
+        bool_to_int(include_in_salience),
+        to_json_text(data),
     )
+    for attempt in range(4):
+        seq = _next_event_seq(conn, run_id)
+        try:
+            conn.execute(
+                """
+                INSERT INTO run_events(
+                  event_id, run_id, seq, ts, namespace, action, tool_name, event_type,
+                  target, path, symbol, query_text, params_summary, result_summary,
+                  success, decision, risk_level, est_tokens, result_size, input_hash,
+                  output_hash, duration_ms, error_code, error_message, salience_text,
+                  include_in_salience, data_json
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (params[0], params[1], seq) + params[3:],
+            )
+            break
+        except sqlite3.IntegrityError:
+            if attempt == 3:
+                raise GovernorServiceError(
+                    "event_seq_conflict",
+                    "Unable to allocate a unique event sequence.",
+                    details={"run_id": run_id},
+                )
     upsert_event_fts(conn, event_id, run_id, salience_text, query_text, result_summary, target, path)
     return event_id
 
@@ -643,7 +718,7 @@ def _update_diagnostic_state(
 
 
 def _record_governor_call(conn: sqlite3.Connection, run_id: str, tool_name: str) -> None:
-    namespace, action = _namespace_and_action(tool_name)
+    namespace, action = namespace_and_action(tool_name)
     _insert_event(
         conn,
         run_id=run_id,
@@ -679,14 +754,23 @@ def init_state(root: Path) -> Dict[str, Any]:
     return {"state_dir": str(default_state_dir(root)), "database": str(database_path(root)), "created": True, "fts_enabled": bool(fts_enabled)}
 
 
-def list_profiles_data() -> Dict[str, Any]:
-    names = list_budget_profiles()
-    details = [budget_profile_to_dict(get_budget_profile(name)) for name in names]
-    return {"profiles": names, "details": details, "profile_details": {item["name"]: item for item in details}}
+def list_profiles_data(root: Optional[Path] = None) -> Dict[str, Any]:
+    overrides, errors, _path = _profile_overrides(root or Path.cwd())
+    names = list_budget_profiles(overrides=overrides)
+    details = [budget_profile_to_dict(get_budget_profile(name, overrides=overrides)) for name in names]
+    custom_profiles = sorted(overrides.keys())
+    return {
+        "profiles": names,
+        "details": details,
+        "profile_details": {item["name"]: item for item in details},
+        "custom_profiles": custom_profiles,
+        "profile_errors": errors,
+    }
 
 
 def doctor_data(root: Path, package_version: str) -> Dict[str, Any]:
     package = importlib.import_module("agent_governor")
+    overrides, errors, config_path = _profile_overrides(root)
     with connect_database(root) as conn:
         runs = int((conn.execute("SELECT COUNT(*) AS c FROM runs").fetchone() or {"c": 0})["c"])
         events = int((conn.execute("SELECT COUNT(*) AS c FROM run_events").fetchone() or {"c": 0})["c"])
@@ -710,6 +794,10 @@ def doctor_data(root: Path, package_version: str) -> Dict[str, Any]:
         "tests_count": tests,
         "patches_count": patches,
         "fts_enabled": bool(fts_enabled),
+        "profiles_config_path": str(config_path),
+        "profiles_config_exists": config_path.exists(),
+        "custom_profile_count": len(overrides),
+        "profile_errors": errors,
         "python": sys.version,
         "executable": sys.executable,
     }
@@ -719,18 +807,27 @@ def version_data(package_version: str) -> Dict[str, Any]:
     return {"version": package_version}
 
 
-def start_run_data(root: Path, task: str, profile_name: str, force: bool = False, enforce_no_active: bool = False) -> Dict[str, Any]:
-    profile = _require_profile(profile_name)
+def start_run_data(
+    root: Path,
+    task: str,
+    profile_name: str,
+    force: bool = False,
+    enforce_no_active: bool = False,
+    allow_parallel: bool = False,
+) -> Dict[str, Any]:
+    profile = _require_profile(profile_name, root)
     now = utc_now_iso()
+    abandoned_run_id = None
+    session_id = os.environ.get("AGENT_SUITE_SESSION_ID", "").strip() or None
     with connect_database(root) as conn:
         active = _fetch_active_run_row(conn)
-        if active is not None and not force and enforce_no_active:
+        if active is not None and not allow_parallel and not force and enforce_no_active:
             raise GovernorServiceError("active_run_exists", "An active run already exists. Finish or reset it, or pass force=true.", details={"run_id": str(active["run_id"])})
-        if active is not None and (force or not enforce_no_active):
-            run_id = str(active["run_id"])
+        if active is not None and not allow_parallel and (force or not enforce_no_active):
+            abandoned_run_id = str(active["run_id"])
             conn.execute(
                 "UPDATE runs SET status='abandoned', finished_at=?, updated_at=?, duration_ms=? WHERE run_id = ?",
-                (now, now, _duration_ms(str(active["started_at"]), now), run_id),
+                (now, now, _duration_ms(str(active["started_at"]), now), abandoned_run_id),
             )
         run_id = make_run_id()
         conn.execute(
@@ -774,21 +871,25 @@ def start_run_data(root: Path, task: str, profile_name: str, force: bool = False
                 0,
                 "",
                 to_json_text([]),
-                to_json_text({"diagnostic_state": {}}),
+                to_json_text({"diagnostic_state": {}, "session_id": session_id}),
             ),
         )
         upsert_run_fts(conn, run_id, task, "")
         run = _run_row_to_dict(_require_run_row(conn, run_id))
-    return {"started": True, "run_id": run_id, "run": run, "budget": budget_profile_to_dict(profile)}
+    payload = {"started": True, "run_id": run_id, "run": run, "budget": budget_profile_to_dict(profile)}
+    if abandoned_run_id:
+        payload["abandoned_run_id"] = abandoned_run_id
+    payload["session_id"] = session_id or ""
+    return payload
 
 
-def record_event_data(root: Path, kind: str, data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def record_event_data(root: Path, kind: str, data: Optional[Dict[str, Any]] = None, run_id: Optional[str] = None) -> Dict[str, Any]:
     payload = dict(data or {})
     with connect_database(root) as conn:
-        run = _require_active_run_row(conn)
+        run = _resolve_target_run_row(conn, run_id)
         run_id = str(run["run_id"])
         tool_name = str(payload.get("tool") or payload.get("tool_name") or "")
-        namespace, action = _namespace_and_action(tool_name)
+        namespace, action = namespace_and_action(tool_name)
         target = str(payload.get("target") or "")
         path = str(payload.get("path") or "")
         result_summary = str(payload.get("result_summary") or payload.get("detail") or "")
@@ -825,14 +926,23 @@ def record_event_data(root: Path, kind: str, data: Optional[Dict[str, Any]] = No
     return {"run_id": run_id, "appended": True, "event_id": event_id, "event_count": count}
 
 
-def record_tool_call_data(root: Path, tool: str, target: str = "", success: bool = True, tokens: int = 0, detail: str = "") -> Dict[str, Any]:
+def record_tool_call_data(
+    root: Path,
+    tool: str,
+    target: str = "",
+    success: bool = True,
+    tokens: int = 0,
+    detail: str = "",
+    run_id: Optional[str] = None,
+    input_hash: str = "",
+) -> Dict[str, Any]:
     payload = {"tool": tool, "target": target, "success": bool(success), "tokens": int(tokens), "detail": detail}
     with connect_database(root) as conn:
-        run = _require_active_run_row(conn)
+        run = _resolve_target_run_row(conn, run_id)
         run_id = str(run["run_id"])
-        namespace, action = _namespace_and_action(tool)
+        namespace, action = namespace_and_action(tool)
         target_value = str(target or "")
-        path = target_value if any(ch in target_value for ch in ("/", "\\", ".")) else ""
+        path = target_value if looks_like_path(target_value) else ""
         event_id = _insert_event(
             conn,
             run_id,
@@ -851,7 +961,7 @@ def record_tool_call_data(root: Path, tool: str, target: str = "", success: bool
             "",
             int(tokens),
             len(detail.encode("utf-8")),
-            _hash_text(to_json_text({"tool": tool, "target": target_value})),
+            str(input_hash or _hash_text(to_json_text({"tool": tool, "target": target_value}))),
             _hash_text(detail),
             None,
             "",
@@ -870,11 +980,11 @@ def record_tool_call_data(root: Path, tool: str, target: str = "", success: bool
             deltas["router_call_count"] = 1
         elif namespace == "governor":
             deltas["governor_call_count"] = 1
-        if _looks_like_file_read(action) and path:
+        if looks_like_file_read(action) and path:
             deltas["files_read_count"] = 1
-        if _looks_like_edit(action):
+        if looks_like_edit(action):
             deltas["edit_count"] = 1
-        if _looks_like_execute(action):
+        if looks_like_execute(action, namespace):
             deltas["execute_count"] = 1
         if not success:
             deltas["error_count"] = 1
@@ -883,9 +993,16 @@ def record_tool_call_data(root: Path, tool: str, target: str = "", success: bool
     return {"run_id": run_id, "appended": True, "event_id": event_id, "event_count": count, "tool_call": payload}
 
 
-def record_test_data(root: Path, command: str, exit_code: int, duration_seconds: Optional[float] = None, summary: str = "") -> Dict[str, Any]:
+def record_test_data(
+    root: Path,
+    command: str,
+    exit_code: int,
+    duration_seconds: Optional[float] = None,
+    summary: str = "",
+    run_id: Optional[str] = None,
+) -> Dict[str, Any]:
     with connect_database(root) as conn:
-        run = _require_active_run_row(conn)
+        run = _resolve_target_run_row(conn, run_id)
         run_id = str(run["run_id"])
         test_id = make_run_id()
         ts = utc_now_iso()
@@ -936,12 +1053,13 @@ def patch_check_data(
     include_diff: bool = False,
     diff_root: Optional[Path] = None,
     diagnostic_tool: Optional[str] = None,
+    run_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     warnings: List[str] = []
     with connect_database(root) as conn:
-        run = _require_active_run_row(conn)
+        run = _resolve_target_run_row(conn, run_id)
         run_id = str(run["run_id"])
-        profile = _require_profile(str(run["profile"]))
+        profile = _require_profile(str(run["profile"]), root)
 
         if diagnostic_tool:
             recorded_warning = _record_governance_call(conn, run_id, diagnostic_tool)
@@ -952,14 +1070,27 @@ def patch_check_data(
         target_root = diff_root or root
         diff_text = get_git_diff(target_root)
         stats = analyze_unified_diff(diff_text)
+        untracked_files = get_untracked_files(target_root)
+        if untracked_files:
+            combined_files = list(stats.files)
+            for path_value in untracked_files:
+                if path_value not in combined_files:
+                    combined_files.append(path_value)
+            largest_file = stats.largest_file or (combined_files[0] if combined_files else None)
+            stats = PatchStats(
+                files_changed=len(combined_files),
+                lines_added=stats.lines_added,
+                lines_deleted=stats.lines_deleted,
+                total_lines_changed=stats.total_lines_changed,
+                files=combined_files,
+                largest_file=largest_file,
+                largest_file_changed_lines=stats.largest_file_changed_lines,
+            )
+            warnings.append("untracked files counted: {0}".format(len(untracked_files)))
         patch_result = evaluate_patch(stats, profile)
         test_summary = _collect_test_summary(conn, run_id)
         decision = evaluate_run(profile, ledger, patch_result=patch_result, test_summary=test_summary)
-        decision_dict = _apply_governance_escalation(
-            asdict(decision),
-            stability={"stable": False, "state_hash": "", "consecutive_no_change": 0},
-            loop_detected=False,
-        )
+        decision_dict = asdict(decision)
 
         stability = {"stable": False, "state_hash": "", "consecutive_no_change": 0}
         if diagnostic_tool:
@@ -1067,27 +1198,31 @@ def patch_check_data(
     return payload
 
 
-def check_budget_data(root: Path, diff_root: Optional[Path] = None, diagnostic_tool: Optional[str] = None) -> Dict[str, Any]:
+def check_budget_data(
+    root: Path,
+    diff_root: Optional[Path] = None,
+    diagnostic_tool: Optional[str] = None,
+    run_id: Optional[str] = None,
+    record_check: bool = True,
+) -> Dict[str, Any]:
     warnings: List[str] = []
     with connect_database(root) as conn:
-        run = _require_active_run_row(conn)
+        run = _resolve_target_run_row(conn, run_id)
         run_id = str(run["run_id"])
-        profile = _require_profile(str(run["profile"]))
-        if diagnostic_tool:
+        profile = _require_profile(str(run["profile"]), root)
+        if diagnostic_tool and record_check:
             recorded_warning = _record_governance_call(conn, run_id, diagnostic_tool)
             if recorded_warning:
                 warnings.append(recorded_warning)
         ledger = _ledger_from_db(conn, run)
-        patch_stats = _latest_patch_stats(conn, run_id)
-        if patch_stats is None:
-            patch_stats = analyze_unified_diff(get_git_diff(diff_root or root))
+        patch_stats = analyze_unified_diff(get_git_diff(diff_root or root))
         tests = _collect_test_summary(conn, run_id)
-        usage = compute_budget_usage(ledger, patch_stats=patch_stats, test_summary=tests)
+        usage = compute_budget_usage(ledger, patch_stats=patch_stats, test_summary=tests, started_at=str(run["started_at"]))
         decision = evaluate_budget(profile, usage)
         decision_dict = asdict(decision)
 
         stability = {"stable": False, "state_hash": "", "consecutive_no_change": 0}
-        if diagnostic_tool:
+        if diagnostic_tool and record_check:
             try:
                 stability = _update_diagnostic_state(conn, run_id, ledger, diagnostic_tool, patch_stats)
             except Exception as exc:  # pragma: no cover - defensive
@@ -1096,16 +1231,17 @@ def check_budget_data(root: Path, diff_root: Optional[Path] = None, diagnostic_t
             loop_detected = _detect_repeated_governance_loop(ledger)
             decision_dict = _apply_governance_escalation(decision_dict, stability, loop_detected)
 
-        _set_run_fields(
-            conn,
-            run_id,
-            {
-                "decision": str(decision_dict.get("action", "continue")),
-                "risk_level": str(decision_dict.get("risk", "low")),
-                "warning_count": len(list(decision_dict.get("warnings", []))),
-            },
-        )
-    return {
+        if record_check:
+            _set_run_fields(
+                conn,
+                run_id,
+                {
+                    "decision": str(decision_dict.get("action", "continue")),
+                    "risk_level": str(decision_dict.get("risk", "low")),
+                    "warning_count": len(list(decision_dict.get("warnings", []))),
+                },
+            )
+    payload = {
         "run_id": run_id,
         "profile": profile.name,
         "usage": asdict(usage),
@@ -1116,15 +1252,24 @@ def check_budget_data(root: Path, diff_root: Optional[Path] = None, diagnostic_t
         "consecutive_no_change": int(stability["consecutive_no_change"]),
         "warnings": warnings,
     }
+    if not record_check:
+        payload["read_only"] = True
+    return payload
 
 
-def status_data(root: Path, diff_root: Optional[Path] = None, diagnostic_tool: Optional[str] = None) -> Dict[str, Any]:
+def status_data(
+    root: Path,
+    diff_root: Optional[Path] = None,
+    diagnostic_tool: Optional[str] = None,
+    run_id: Optional[str] = None,
+    record_check: bool = True,
+) -> Dict[str, Any]:
     warnings: List[str] = []
     with connect_database(root) as conn:
-        run = _require_active_run_row(conn)
+        run = _resolve_target_run_row(conn, run_id)
         run_id = str(run["run_id"])
-        profile = _require_profile(str(run["profile"]))
-        if diagnostic_tool:
+        profile = _require_profile(str(run["profile"]), root)
+        if diagnostic_tool and record_check:
             recorded_warning = _record_governance_call(conn, run_id, diagnostic_tool)
             if recorded_warning:
                 warnings.append(recorded_warning)
@@ -1132,12 +1277,12 @@ def status_data(root: Path, diff_root: Optional[Path] = None, diagnostic_tool: O
         patch_result = evaluate_patch(patch_stats, profile)
         tests = _collect_test_summary(conn, run_id)
         ledger = _ledger_from_db(conn, run)
-        usage = compute_budget_usage(ledger, patch_stats=patch_stats, test_summary=tests)
+        usage = compute_budget_usage(ledger, patch_stats=patch_stats, test_summary=tests, started_at=str(run["started_at"]))
         decision = evaluate_run(profile, ledger, patch_result=patch_result, test_summary=tests)
         decision_dict = asdict(decision)
 
         stability = {"stable": False, "state_hash": "", "consecutive_no_change": 0}
-        if diagnostic_tool:
+        if diagnostic_tool and record_check:
             try:
                 stability = _update_diagnostic_state(conn, run_id, ledger, diagnostic_tool, patch_stats)
             except Exception as exc:  # pragma: no cover - defensive
@@ -1146,23 +1291,27 @@ def status_data(root: Path, diff_root: Optional[Path] = None, diagnostic_tool: O
             loop_detected = _detect_repeated_governance_loop(ledger)
             decision_dict = _apply_governance_escalation(decision_dict, stability, loop_detected)
 
-        _set_run_fields(
-            conn,
-            run_id,
-            {
-                "decision": str(decision_dict.get("action", "continue")),
-                "risk_level": str(decision_dict.get("risk", "low")),
-                "files_changed_count": int(patch_stats.files_changed),
-                "lines_added": int(patch_stats.lines_added),
-                "lines_deleted": int(patch_stats.lines_deleted),
-                "warning_count": len(list(decision_dict.get("warnings", []))),
-            },
-        )
-        run_payload = _run_row_to_dict(_require_run_row(conn, run_id))
-    return {
+        if record_check:
+            _set_run_fields(
+                conn,
+                run_id,
+                {
+                    "decision": str(decision_dict.get("action", "continue")),
+                    "risk_level": str(decision_dict.get("risk", "low")),
+                    "files_changed_count": int(patch_stats.files_changed),
+                    "lines_added": int(patch_stats.lines_added),
+                    "lines_deleted": int(patch_stats.lines_deleted),
+                    "warning_count": len(list(decision_dict.get("warnings", []))),
+                },
+            )
+            run_payload = _run_row_to_dict(_require_run_row(conn, run_id))
+        else:
+            run_payload = _run_row_to_dict(run)
+    payload = {
         "run_id": run_id,
         "profile": profile.name,
         "run": run_payload,
+        "session_id": _run_session_id(run_payload),
         "usage": asdict(usage),
         "patch": {"stats": asdict(patch_stats), "risk": patch_result.risk, "warnings": list(patch_result.warnings), "recommendation": patch_result.recommendation},
         "tests": test_summary_to_dict(tests),
@@ -1172,13 +1321,23 @@ def status_data(root: Path, diff_root: Optional[Path] = None, diagnostic_tool: O
         "consecutive_no_change": int(stability["consecutive_no_change"]),
         "warnings": warnings,
     }
+    if not record_check:
+        payload["read_only"] = True
+    return payload
 
 
-def finish_run_data(root: Path, status: Optional[str] = None, result: Optional[str] = None, final_summary: str = "") -> Dict[str, Any]:
+def finish_run_data(
+    root: Path,
+    status: Optional[str] = None,
+    result: Optional[str] = None,
+    final_summary: str = "",
+    run_id: Optional[str] = None,
+    write_report: bool = False,
+) -> Dict[str, Any]:
     chosen = _resolve_finish_status(status, result)
     now = utc_now_iso()
     with connect_database(root) as conn:
-        run = _require_active_run_row(conn)
+        run = _resolve_target_run_row(conn, run_id)
         run_id = str(run["run_id"])
         summary = str(final_summary or run["final_summary"] or "")
         conn.execute(
@@ -1186,7 +1345,100 @@ def finish_run_data(root: Path, status: Optional[str] = None, result: Optional[s
             (chosen, now, now, _duration_ms(str(run["started_at"]), now), summary, run_id),
         )
         upsert_run_fts(conn, run_id, str(run["task"] or ""), summary)
-    return {"run_id": run_id, "finished": True, "status": chosen, "database": str(database_path(root))}
+        payload = _run_row_to_dict(_require_run_row(conn, run_id))
+    out = {"run_id": run_id, "finished": True, "status": chosen, "database": str(database_path(root))}
+    if write_report:
+        report_path = _write_run_report(root, payload)
+        out["report_path"] = str(report_path)
+    return out
+
+
+def _write_run_report(root: Path, run_payload: Dict[str, Any]) -> Path:
+    run_id = str(run_payload["run_id"])
+    profile = _require_profile(str(run_payload["profile"]), root)
+    report_dir = default_state_dir(root) / "reports"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    path = report_dir / "{0}.md".format(run_id)
+    with connect_database(root) as conn:
+        ledger = _ledger_from_db(conn, _require_run_row(conn, run_id))
+        patch_stats = _latest_patch_stats(conn, run_id) or PatchStats(0, 0, 0, 0, [], None, 0)
+        tests = _collect_test_summary(conn, run_id)
+        usage = compute_budget_usage(ledger, patch_stats=patch_stats, test_summary=tests, started_at=str(run_payload.get("started_at") or ""))
+        decision_rows = conn.execute(
+            "SELECT ts, event_type, decision, risk_level, data_json FROM run_events WHERE run_id = ? AND decision != '' ORDER BY ts ASC, seq ASC",
+            (run_id,),
+        ).fetchall()
+        patch_rows = conn.execute(
+            "SELECT ts, files_changed, lines_added, lines_deleted, risk_level FROM run_patches WHERE run_id = ? ORDER BY ts ASC",
+            (run_id,),
+        ).fetchall()
+        failed_tests = conn.execute(
+            "SELECT command FROM run_tests WHERE run_id = ? AND success = 0 ORDER BY ts DESC LIMIT 5",
+            (run_id,),
+        ).fetchall()
+    metrics = [
+        ("tool_calls", usage.tool_calls, profile.max_tool_calls),
+        ("thrift_calls", usage.thrift_calls, profile.max_thrift_calls),
+        ("files_changed", usage.files_changed, profile.max_files_changed),
+        ("tests", usage.tests, profile.max_tests),
+        ("est_tokens", usage.est_tokens, profile.max_est_tokens),
+        ("run_minutes", usage.run_minutes, profile.max_run_minutes),
+    ]
+    lines = [
+        "# Run {0}".format(run_id),
+        "",
+        "task: {0}".format(run_payload.get("task", "")),
+        "profile: {0}".format(run_payload.get("profile", "")),
+        "status: {0}".format(run_payload.get("status", "")),
+        "duration_ms: {0}".format(run_payload.get("duration_ms", "")),
+        "started_at: {0}".format(run_payload.get("started_at", "")),
+        "finished_at: {0}".format(run_payload.get("finished_at", "")),
+        "",
+        "## Budget utilization",
+    ]
+    for name, used, limit in metrics:
+        pct = 0 if not limit else int((float(used) / float(limit)) * 100)
+        lines.append("- {0}: {1}/{2} ({3}%)".format(name, used, limit, pct))
+    lines.extend(["", "## Decision timeline"])
+    for row in decision_rows:
+        data = from_json_text(row["data_json"], {})
+        first_warning = ""
+        if isinstance(data, dict):
+            warnings = data.get("warnings", [])
+            if isinstance(warnings, list) and warnings:
+                first_warning = str(warnings[0])
+        lines.append(
+            "- {0}: {1} {2} {3}".format(
+                str(row["ts"] or ""),
+                str(row["event_type"] or ""),
+                str(row["decision"] or ""),
+                first_warning,
+            ).rstrip()
+        )
+    lines.extend(["", "## Patches"])
+    for row in patch_rows:
+        lines.append(
+            "- {0}: files={1} +{2}/-{3} risk={4}".format(
+                str(row["ts"] or ""),
+                int(row["files_changed"] or 0),
+                int(row["lines_added"] or 0),
+                int(row["lines_deleted"] or 0),
+                str(row["risk_level"] or ""),
+            )
+        )
+    lines.extend(["", "## Tests"])
+    lines.append(
+        "- total={0} passed={1} failed={2}".format(
+            int(tests.total_runs),
+            int(tests.passed_runs),
+            int(tests.failed_runs),
+        )
+    )
+    for row in failed_tests:
+        lines.append("- failed: {0}".format(str(row["command"] or "")))
+    lines.extend(["", "## Final summary", str(run_payload.get("final_summary", "") or "")])
+    path.write_text("\n".join(lines).strip() + "\n", encoding="utf-8")
+    return path
 
 
 def reset_run_data(root: Path, yes: bool = False) -> Dict[str, Any]:
@@ -1205,8 +1457,16 @@ def reset_run_data(root: Path, yes: bool = False) -> Dict[str, Any]:
     return {"reset": True, "active_run": run_id}
 
 
-def recent_runs_data(root: Path, limit: int = 10, profile: Optional[str] = None, status: Optional[str] = None) -> Dict[str, Any]:
+def recent_runs_data(
+    root: Path,
+    limit: int = 10,
+    profile: Optional[str] = None,
+    status: Optional[str] = None,
+    offset: int = 0,
+    session_id: Optional[str] = None,
+) -> Dict[str, Any]:
     lim = max(1, min(int(limit), 200))
+    off = max(0, min(int(offset), 10000))
     where = []
     params: List[Any] = []
     if profile:
@@ -1215,23 +1475,52 @@ def recent_runs_data(root: Path, limit: int = 10, profile: Optional[str] = None,
     if status:
         where.append("status = ?")
         params.append(status)
+    if session_id:
+        where.append("json_extract(data_json, '$.session_id') = ?")
+        params.append(session_id)
     sql = "SELECT * FROM runs"
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY started_at DESC LIMIT ?"
-    params.append(lim)
+    sql += " ORDER BY started_at DESC LIMIT ? OFFSET ?"
+    params.extend([lim, off])
     with connect_database(root) as conn:
-        rows = conn.execute(sql, tuple(params)).fetchall()
+        try:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        except sqlite3.OperationalError:
+            if session_id:
+                where = [item for item in where if not item.startswith("json_extract(")]
+                params = [profile] if profile else []
+                if status:
+                    params.append(status)
+                where.append("data_json LIKE ?")
+                params.append('%"session_id":"{0}"%'.format(session_id.replace('"', '\\"')))
+                sql = "SELECT * FROM runs"
+                if where:
+                    sql += " WHERE " + " AND ".join(where)
+                sql += " ORDER BY started_at DESC LIMIT ? OFFSET ?"
+                params.extend([lim, off])
+                rows = conn.execute(sql, tuple(params)).fetchall()
+            else:
+                raise
     runs = [_compact_run(_run_row_to_dict(row)) for row in rows]
     return {"runs": runs, "count": len(runs)}
 
 
-def get_run_data(root: Path, run_id: str, include_events: bool = False) -> Dict[str, Any]:
+def get_run_data(root: Path, run_id: str, include_events: bool = False, events_limit: int = 200) -> Dict[str, Any]:
+    lim = max(1, min(int(events_limit), 2000))
     with connect_database(root) as conn:
         run = _require_run_row(conn, run_id)
-        out: Dict[str, Any] = {"run": _run_row_to_dict(run)}
+        run_payload = _run_row_to_dict(run)
+        out: Dict[str, Any] = {"run": run_payload, "session_id": _run_session_id(run_payload)}
         if include_events:
-            out["events"] = _load_events_for_run(conn, run_id)
+            total = int((conn.execute("SELECT COUNT(*) AS c FROM run_events WHERE run_id = ?", (run_id,)).fetchone() or {"c": 0})["c"])
+            rows = conn.execute(
+                "SELECT * FROM (SELECT * FROM run_events WHERE run_id = ? ORDER BY ts DESC, seq DESC LIMIT ?) ORDER BY seq ASC, ts ASC",
+                (run_id, lim),
+            ).fetchall()
+            out["events"] = [_event_row_to_dict(row) for row in rows]
+            out["events_total"] = total
+            out["events_truncated"] = total > len(rows)
     return out
 
 
@@ -1250,11 +1539,12 @@ def _search_runs_like(conn: sqlite3.Connection, query: str, limit: int) -> List[
     ).fetchall()
 
 
-def search_runs_data(root: Path, query: str, limit: int = 10) -> Dict[str, Any]:
+def search_runs_data(root: Path, query: str, limit: int = 10, offset: int = 0) -> Dict[str, Any]:
     q = str(query or "").strip()
     if not q:
         raise GovernorServiceError("invalid_arguments", "Field 'query' must be a non-empty string.")
     lim = max(1, min(int(limit), 200))
+    off = max(0, min(int(offset), 10000))
     with connect_database(root) as conn:
         used_fts = False
         if has_fts_table(conn, "run_fts"):
@@ -1266,20 +1556,30 @@ def search_runs_data(root: Path, query: str, limit: int = 10) -> Dict[str, Any]:
                     JOIN runs r ON r.run_id = f.run_id
                     WHERE run_fts MATCH ?
                     ORDER BY bm25(run_fts), r.started_at DESC
-                    LIMIT ?
+                    LIMIT ? OFFSET ?
                     """,
-                    (q, lim),
+                    (q, lim, off),
                 ).fetchall()
                 used_fts = True
             except sqlite3.OperationalError:
                 rows = _search_runs_like(conn, q, lim)
+                rows = rows[off : off + lim]
         else:
             rows = _search_runs_like(conn, q, lim)
+            rows = rows[off : off + lim]
     return {"query": q, "runs": [_compact_run(_run_row_to_dict(row)) for row in rows], "count": len(rows), "fts_used": used_fts}
 
 
-def recent_events_data(root: Path, limit: int = 20, run_id: Optional[str] = None, namespace: Optional[str] = None, tool_name: Optional[str] = None) -> Dict[str, Any]:
+def recent_events_data(
+    root: Path,
+    limit: int = 20,
+    run_id: Optional[str] = None,
+    namespace: Optional[str] = None,
+    tool_name: Optional[str] = None,
+    offset: int = 0,
+) -> Dict[str, Any]:
     lim = max(1, min(int(limit), 500))
+    off = max(0, min(int(offset), 10000))
     where = []
     params: List[Any] = []
     if run_id:
@@ -1294,8 +1594,8 @@ def recent_events_data(root: Path, limit: int = 20, run_id: Optional[str] = None
     sql = "SELECT * FROM run_events"
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY ts DESC, seq DESC LIMIT ?"
-    params.append(lim)
+    sql += " ORDER BY ts DESC, seq DESC LIMIT ? OFFSET ?"
+    params.extend([lim, off])
     with connect_database(root) as conn:
         rows = conn.execute(sql, tuple(params)).fetchall()
     events = [_event_row_to_dict(row) for row in rows]
@@ -1326,11 +1626,12 @@ def _search_events_like(conn: sqlite3.Connection, query: str, limit: int, run_id
     ).fetchall()
 
 
-def search_events_data(root: Path, query: str, limit: int = 20, run_id: Optional[str] = None) -> Dict[str, Any]:
+def search_events_data(root: Path, query: str, limit: int = 20, run_id: Optional[str] = None, offset: int = 0) -> Dict[str, Any]:
     q = str(query or "").strip()
     if not q:
         raise GovernorServiceError("invalid_arguments", "Field 'query' must be a non-empty string.")
     lim = max(1, min(int(limit), 500))
+    off = max(0, min(int(offset), 10000))
     with connect_database(root) as conn:
         used_fts = False
         if has_fts_table(conn, "run_event_fts"):
@@ -1343,9 +1644,9 @@ def search_events_data(root: Path, query: str, limit: int = 20, run_id: Optional
                         JOIN run_events e ON e.event_id = f.event_id
                         WHERE run_event_fts MATCH ? AND e.run_id = ?
                         ORDER BY bm25(run_event_fts), e.ts DESC
-                        LIMIT ?
+                        LIMIT ? OFFSET ?
                         """,
-                        (q, run_id, lim),
+                        (q, run_id, lim, off),
                     ).fetchall()
                 else:
                     rows = conn.execute(
@@ -1355,15 +1656,15 @@ def search_events_data(root: Path, query: str, limit: int = 20, run_id: Optional
                         JOIN run_events e ON e.event_id = f.event_id
                         WHERE run_event_fts MATCH ?
                         ORDER BY bm25(run_event_fts), e.ts DESC
-                        LIMIT ?
+                        LIMIT ? OFFSET ?
                         """,
-                        (q, lim),
+                        (q, lim, off),
                     ).fetchall()
                 used_fts = True
             except sqlite3.OperationalError:
-                rows = _search_events_like(conn, q, lim, run_id)
+                rows = _search_events_like(conn, q, lim + off, run_id)[off : off + lim]
         else:
-            rows = _search_events_like(conn, q, lim, run_id)
+            rows = _search_events_like(conn, q, lim + off, run_id)[off : off + lim]
     events = [_event_row_to_dict(row) for row in rows]
     return {"query": q, "events": events, "count": len(events), "fts_used": used_fts}
 
@@ -1376,26 +1677,243 @@ def get_event_data(root: Path, event_id: str) -> Dict[str, Any]:
     return {"event": _event_row_to_dict(row)}
 
 
+def sync_thrift_data(root: Path, run_id: Optional[str] = None, thrift_sqlite: Optional[str] = None) -> Dict[str, Any]:
+    with connect_database(root) as conn:
+        run = _resolve_target_run_row(conn, run_id)
+        run_id = str(run["run_id"])
+        run_payload = _run_row_to_dict(run)
+        session_id = _run_session_id(run_payload) or None
+        finished_at = str(run["finished_at"] or utc_now_iso())
+        try:
+            sync_payload = load_thrift_events(
+                root,
+                started_at=str(run["started_at"]),
+                finished_at=finished_at,
+                thrift_sqlite=thrift_sqlite,
+                session_id=session_id,
+            )
+        except FileNotFoundError as exc:
+            raise GovernorServiceError("thrift_db_not_found", "Thrift SQLite database not found.", details={"path": str(exc)}) from exc
+        except ValueError:
+            raise GovernorServiceError("thrift_db_not_found", "Thrift SQLite database must resolve inside the governor root.")
+        except sqlite3.OperationalError as exc:
+            raise GovernorServiceError("thrift_schema_unsupported", str(exc)) from exc
+        warnings: List[str] = []
+        if session_id and not sync_payload["rows"]:
+            thrift_path = Path(sync_payload["path"])
+            uri = "file:{0}?mode=ro".format(thrift_path.as_posix().replace(":", "%3A"))
+            conn_ro = sqlite3.connect(uri, uri=True)
+            try:
+                row = conn_ro.execute(
+                    "SELECT COUNT(*) FROM economy_events WHERE ts >= ? AND ts <= ?",
+                    (str(run["started_at"]), finished_at),
+                ).fetchone()
+            finally:
+                conn_ro.close()
+            unmatched = int(row[0] or 0) if row is not None else 0
+            if unmatched > 0:
+                warnings.append(
+                    "0 events matched session '{0}' but {1} events exist in the window; check THRIFT_SESSION_ID/AGENT_SUITE_SESSION_ID alignment".format(
+                        session_id,
+                        unmatched,
+                    )
+                )
+        existing = {
+            str(row["input_hash"] or "")
+            for row in conn.execute(
+                "SELECT input_hash FROM run_events WHERE run_id = ? AND namespace = 'thrift' AND input_hash != ''",
+                (run_id,),
+            ).fetchall()
+        }
+        imported = 0
+        skipped = 0
+        for row in sync_payload["rows"]:
+            content_hash = str(row["content_hash"] or "")
+            if content_hash and content_hash in existing:
+                skipped += 1
+                continue
+            tool = str(row["tool"] or "")
+            target = str(row["target"] or "")
+            path_value = str(row["path"] or "")
+            namespace, action = namespace_and_action("thrift_" + tool)
+            data = {
+                "tool": "thrift_" + tool,
+                "target": target,
+                "path": path_value,
+                "source": "thrift_sync",
+                "session_id": str(row["session_id"] or ""),
+                "est_tokens": int(row["est_tokens"] or 0),
+                "tokens": int(row["est_tokens"] or 0),
+            }
+            _insert_event(
+                conn,
+                run_id,
+                "tool_call",
+                "thrift",
+                action,
+                "thrift_" + tool,
+                target,
+                path_value,
+                "",
+                "",
+                "",
+                str(row["error"] or ""),
+                bool(int(row["success"] or 0)),
+                "",
+                "",
+                int(row["est_tokens"] or 0),
+                int(row["result_size"] or 0),
+                content_hash,
+                "",
+                None,
+                "",
+                str(row["error"] or ""),
+                True,
+                data,
+            )
+            deltas = {
+                "tool_call_count": 1,
+                "thrift_call_count": 1,
+                "est_tokens_total": int(row["est_tokens"] or 0),
+            }
+            if looks_like_file_read(action) and path_value:
+                deltas["files_read_count"] = 1
+            if looks_like_edit(action):
+                deltas["edit_count"] = 1
+            if looks_like_execute(action, "thrift"):
+                deltas["execute_count"] = 1
+            if not bool(int(row["success"] or 0)):
+                deltas["error_count"] = 1
+            _bump_run_counters(conn, run_id, deltas)
+            if content_hash:
+                existing.add(content_hash)
+            imported += 1
+    payload = {
+        "run_id": run_id,
+        "imported": imported,
+        "skipped_duplicates": skipped,
+        "thrift_db": str(sync_payload["path"]),
+        "window": {"from": str(run["started_at"]), "to": finished_at},
+    }
+    if warnings:
+        payload["warnings"] = warnings
+    return payload
+
+
+def stats_data(root: Path, since_days: int = 30) -> Dict[str, Any]:
+    days = max(1, min(int(since_days), 3650))
+    threshold = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with connect_database(root) as conn:
+        rows = conn.execute(
+            """
+            SELECT
+              profile,
+              COUNT(*) AS run_count,
+              SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) AS success_count,
+              SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed_count,
+              SUM(CASE WHEN status='stopped' THEN 1 ELSE 0 END) AS stopped_count,
+              SUM(CASE WHEN status='abandoned' THEN 1 ELSE 0 END) AS abandoned_count,
+              AVG(COALESCE(duration_ms, 0)) AS avg_duration_ms,
+              AVG(COALESCE(est_tokens_total, 0)) AS avg_est_tokens_total,
+              AVG(COALESCE(files_changed_count, 0)) AS avg_files_changed_count,
+              AVG(COALESCE(tool_call_count, 0)) AS avg_tool_call_count,
+              AVG(CASE WHEN decision='stop' THEN 1.0 ELSE 0.0 END) AS stop_rate,
+              AVG(CASE WHEN decision='warn' THEN 1.0 ELSE 0.0 END) AS warn_rate
+            FROM runs
+            WHERE started_at >= ?
+            GROUP BY profile
+            ORDER BY run_count DESC, profile ASC
+            """,
+            (threshold,),
+        ).fetchall()
+        total = conn.execute(
+            """
+            SELECT
+              COUNT(*) AS run_count,
+              SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) AS success_count,
+              SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed_count,
+              SUM(CASE WHEN status='stopped' THEN 1 ELSE 0 END) AS stopped_count,
+              SUM(CASE WHEN status='abandoned' THEN 1 ELSE 0 END) AS abandoned_count,
+              AVG(COALESCE(duration_ms, 0)) AS avg_duration_ms,
+              AVG(COALESCE(est_tokens_total, 0)) AS avg_est_tokens_total,
+              AVG(COALESCE(files_changed_count, 0)) AS avg_files_changed_count,
+              AVG(COALESCE(tool_call_count, 0)) AS avg_tool_call_count,
+              AVG(CASE WHEN decision='stop' THEN 1.0 ELSE 0.0 END) AS stop_rate,
+              AVG(CASE WHEN decision='warn' THEN 1.0 ELSE 0.0 END) AS warn_rate
+            FROM runs
+            WHERE started_at >= ?
+            """,
+            (threshold,),
+        ).fetchone()
+    profiles = [row_to_dict(row) for row in rows]
+    totals = row_to_dict(total) if total is not None else {}
+    return {"since_days": days, "profiles": profiles, "totals": totals}
+
+
 def _stale_candidates(conn: sqlite3.Connection, stale_after_minutes: int) -> List[Dict[str, Any]]:
-    threshold = datetime.now(timezone.utc) - timedelta(minutes=max(1, stale_after_minutes))
-    rows = conn.execute("SELECT * FROM runs WHERE status='active' ORDER BY updated_at ASC").fetchall()
-    out = []
-    for row in rows:
-        updated = _parse_iso_utc(str(row["updated_at"] or ""))
-        if updated is not None and updated <= threshold:
-            out.append(_run_row_to_dict(row))
-    return out
+    threshold = (datetime.now(timezone.utc) - timedelta(minutes=max(1, stale_after_minutes))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = conn.execute(
+        "SELECT * FROM runs WHERE status='active' AND updated_at <= ? ORDER BY updated_at ASC",
+        (threshold,),
+    ).fetchall()
+    return [_run_row_to_dict(row) for row in rows]
 
 
-def _prune_candidates(conn: sqlite3.Connection, older_than_days: int) -> List[Dict[str, Any]]:
-    threshold = datetime.now(timezone.utc) - timedelta(days=max(1, older_than_days))
-    rows = conn.execute("SELECT * FROM run_events ORDER BY ts ASC").fetchall()
-    out = []
-    for row in rows:
-        ts = _parse_iso_utc(str(row["ts"] or ""))
-        if ts is not None and ts <= threshold:
-            out.append(_event_row_to_dict(row))
-    return out
+def _prune_candidates(conn: sqlite3.Connection, older_than_days: int) -> List[str]:
+    threshold = (datetime.now(timezone.utc) - timedelta(days=max(1, older_than_days))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = conn.execute(
+        "SELECT event_id FROM run_events WHERE ts <= ? ORDER BY ts ASC",
+        (threshold,),
+    ).fetchall()
+    return [str(row["event_id"]) for row in rows]
+
+
+def _old_run_ids(conn: sqlite3.Connection, older_than_days: int) -> List[str]:
+    threshold = (datetime.now(timezone.utc) - timedelta(days=max(1, older_than_days))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = conn.execute(
+        """
+        SELECT run_id
+        FROM runs
+        WHERE status != 'active' AND COALESCE(finished_at, updated_at) <= ?
+        ORDER BY COALESCE(finished_at, updated_at) ASC
+        """,
+        (threshold,),
+    ).fetchall()
+    return [str(row["run_id"]) for row in rows]
+
+
+def _delete_run_id_chunk(conn: sqlite3.Connection, run_ids: Sequence[str]) -> None:
+    placeholders = ",".join("?" for _ in run_ids)
+    if has_fts_table(conn, "run_event_fts"):
+        conn.execute(
+            "DELETE FROM run_event_fts WHERE event_id IN (SELECT event_id FROM run_events WHERE run_id IN ({0}))".format(placeholders),
+            tuple(run_ids),
+        )
+    conn.execute(
+        "DELETE FROM run_events WHERE run_id IN ({0})".format(placeholders),
+        tuple(run_ids),
+    )
+    conn.execute(
+        "DELETE FROM run_tests WHERE run_id IN ({0})".format(placeholders),
+        tuple(run_ids),
+    )
+    conn.execute(
+        "DELETE FROM run_patches WHERE run_id IN ({0})".format(placeholders),
+        tuple(run_ids),
+    )
+    conn.execute(
+        "DELETE FROM diagnostic_state WHERE run_id IN ({0})".format(placeholders),
+        tuple(run_ids),
+    )
+    if has_fts_table(conn, "run_fts"):
+        conn.execute(
+            "DELETE FROM run_fts WHERE run_id IN ({0})".format(placeholders),
+            tuple(run_ids),
+        )
+    conn.execute(
+        "DELETE FROM runs WHERE run_id IN ({0})".format(placeholders),
+        tuple(run_ids),
+    )
 
 
 def _export_jsonl(conn: sqlite3.Connection, path: Path) -> Dict[str, Any]:
@@ -1420,6 +1938,7 @@ def maintenance_data(
     confirm: bool = False,
     stale_after_minutes: int = 120,
     prune_older_than_days: int = 30,
+    prune_runs_older_than_days: int = 90,
     export_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     op = str(action or "").strip().lower()
@@ -1430,13 +1949,15 @@ def maintenance_data(
         "close_stale_runs_apply",
         "prune_old_events_dry_run",
         "prune_old_events_apply",
+        "prune_old_runs_dry_run",
+        "prune_old_runs_apply",
         "export_jsonl",
     }
     if op not in allowed:
         raise GovernorServiceError("invalid_arguments", "Unknown maintenance action: {0}".format(op), details={"allowed": sorted(allowed)})
     with connect_database(root) as conn:
         if op == "doctor":
-            payload = doctor_data(root, package_version="unknown")
+            payload = doctor_data(root, package_version=_PACKAGE_VERSION)
             payload["maintenance_action"] = op
             payload["confirm_required"] = False
             return payload
@@ -1467,21 +1988,39 @@ def maintenance_data(
                 "apply": False,
                 "older_than_days": prune_older_than_days,
                 "count": len(candidates),
-                "sample_event_ids": [str(item.get("event_id", "")) for item in candidates[:50]],
+                "sample_event_ids": candidates[:50],
             }
         if op == "prune_old_events_apply":
             if not confirm:
                 raise GovernorServiceError("confirmation_required", "prune_old_events_apply requires confirm=true.")
-            candidates = _prune_candidates(conn, prune_older_than_days)
-            for item in candidates:
-                conn.execute("DELETE FROM run_events WHERE event_id = ?", (str(item.get("event_id", "")),))
-            return {"action": op, "apply": True, "older_than_days": prune_older_than_days, "deleted_count": len(candidates)}
+            threshold = (datetime.now(timezone.utc) - timedelta(days=max(1, prune_older_than_days))).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if has_fts_table(conn, "run_event_fts"):
+                conn.execute(
+                    "DELETE FROM run_event_fts WHERE event_id IN (SELECT event_id FROM run_events WHERE ts <= ?)",
+                    (threshold,),
+                )
+            cur = conn.execute("DELETE FROM run_events WHERE ts <= ?", (threshold,))
+            return {"action": op, "apply": True, "older_than_days": prune_older_than_days, "deleted_count": int(cur.rowcount or 0)}
+        if op == "prune_old_runs_dry_run":
+            run_ids = _old_run_ids(conn, prune_runs_older_than_days)
+            return {
+                "action": op,
+                "apply": False,
+                "older_than_days": prune_runs_older_than_days,
+                "count": len(run_ids),
+                "sample_run_ids": run_ids[:50],
+            }
+        if op == "prune_old_runs_apply":
+            if not confirm:
+                raise GovernorServiceError("confirmation_required", "prune_old_runs_apply requires confirm=true.")
+            run_ids = _old_run_ids(conn, prune_runs_older_than_days)
+            deleted = 0
+            for index in range(0, len(run_ids), 500):
+                chunk = run_ids[index : index + 500]
+                _delete_run_id_chunk(conn, chunk)
+                deleted += len(chunk)
+            return {"action": op, "apply": True, "older_than_days": prune_runs_older_than_days, "deleted_count": deleted}
         if op == "export_jsonl":
-            if export_path:
-                target = Path(export_path)
-                if not target.is_absolute():
-                    target = (root / target).resolve()
-            else:
-                target = run_archive_path(root)
+            target = _resolve_export_path(root, export_path)
             return {"action": op, **_export_jsonl(conn, target)}
     raise GovernorServiceError("internal_error", "Unhandled maintenance action.")

@@ -216,6 +216,7 @@ def connect_database(root: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout=10000")
     ensure_schema(conn)
     return conn
 
@@ -231,6 +232,37 @@ def _maybe_enable_fts(conn: sqlite3.Connection) -> None:
     except sqlite3.OperationalError:
         # FTS5 may be unavailable on some embedded Python builds.
         return
+
+
+def _repair_run_event_sequences(conn: sqlite3.Connection) -> None:
+    rows = conn.execute(
+        "SELECT run_id, event_id FROM run_events ORDER BY run_id ASC, ts ASC, rowid ASC"
+    ).fetchall()
+    current_run = ""
+    seq = 0
+    for row in rows:
+        run_id = str(row["run_id"])
+        if run_id != current_run:
+            current_run = run_id
+            seq = 1
+        else:
+            seq += 1
+        conn.execute(
+            "UPDATE run_events SET seq = ? WHERE event_id = ?",
+            (seq, str(row["event_id"])),
+        )
+
+
+def _ensure_unique_run_event_seq_index(conn: sqlite3.Connection) -> None:
+    try:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_run_events_run_seq ON run_events(run_id, seq)"
+        )
+    except (sqlite3.IntegrityError, sqlite3.OperationalError):
+        _repair_run_event_sequences(conn)
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_run_events_run_seq ON run_events(run_id, seq)"
+        )
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
@@ -353,6 +385,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_diagnostic_state_run_id ON diagnostic_state(run_id);
         """
     )
+    _ensure_unique_run_event_seq_index(conn)
     _maybe_enable_fts(conn)
 
 

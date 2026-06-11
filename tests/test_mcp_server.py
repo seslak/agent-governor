@@ -1,8 +1,10 @@
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
+import sqlite3
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -95,6 +97,18 @@ class McpServerGatewayTests(unittest.TestCase):
             payload = structured(result)
             self.assertEqual(payload["error"], "unknown_action")
             self.assertIn("available_actions", payload.get("details", {}))
+
+    def test_ping_returns_empty_result(self):
+        message = {"id": 1, "method": "ping", "params": {}}
+        with mock.patch("agent_governor.mcp_server.ok") as ok_mock:
+            mcp_server.handle_request(message)
+        ok_mock.assert_called_once_with(1, {})
+
+    def test_initialize_unknown_protocol_version_falls_back(self):
+        with mock.patch("agent_governor.mcp_server.ok") as ok_mock:
+            mcp_server.handle_request({"id": 1, "method": "initialize", "params": {"protocolVersion": "1900-01-01"}})
+        payload = ok_mock.call_args[0][1]
+        self.assertEqual(payload["protocolVersion"], mcp_server.PROTOCOL_VERSION)
 
     def test_missing_action_returns_error(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -245,6 +259,28 @@ class McpServerGatewayTests(unittest.TestCase):
             result = call_action("reset_run", {}, root)
             self.assertTrue(result["isError"])
             self.assertEqual(structured(result)["error"], "confirmation_required")
+
+    def test_status_record_check_false_is_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            started = self._start_run(root)
+            db_path = root / "state" / "governor" / "governor.sqlite"
+            with closing(sqlite3.connect(str(db_path))) as conn:
+                conn.row_factory = sqlite3.Row
+                before = conn.execute("SELECT decision, governor_call_count FROM runs WHERE run_id = ?", (started["run_id"],)).fetchone()
+            first = call_action("status", {"record_check": False}, root)
+            second = call_action("status", {"record_check": False}, root)
+            self.assertFalse(first["isError"], first)
+            self.assertFalse(second["isError"], second)
+            payload = structured(second)
+            self.assertTrue(payload["read_only"])
+            with closing(sqlite3.connect(str(db_path))) as conn:
+                conn.row_factory = sqlite3.Row
+                run = conn.execute("SELECT decision, governor_call_count FROM runs WHERE run_id = ?", (started["run_id"],)).fetchone()
+                diag_count = conn.execute("SELECT COUNT(*) AS c FROM diagnostic_state WHERE run_id = ?", (started["run_id"],)).fetchone()["c"]
+            self.assertEqual(str(run["decision"] or ""), str(before["decision"] or ""))
+            self.assertEqual(int(run["governor_call_count"] or 0), 0)
+            self.assertEqual(int(diag_count), 0)
 
 
 if __name__ == "__main__":

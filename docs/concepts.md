@@ -25,3 +25,6 @@ Common CLI checkpoint sequence:
 - `python -m agent_governor finish --status success`
 
 `finish --result success` is accepted as an alias for `finish --status success`.
+# Patch stats
+
+`check_budget` computes patch stats live from `git diff` at call time. Stored `run_patches` rows are historical records and are not reused as the authoritative diff state for budget checks.

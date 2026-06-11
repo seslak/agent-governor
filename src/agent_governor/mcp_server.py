@@ -33,8 +33,10 @@ if __package__ in (None, ""):
         reset_run_data,
         search_events_data,
         search_runs_data,
+        stats_data,
         start_run_data,
         status_data,
+        sync_thrift_data,
         version_data,
     )
 else:
@@ -58,13 +60,16 @@ else:
         reset_run_data,
         search_events_data,
         search_runs_data,
+        stats_data,
         start_run_data,
         status_data,
+        sync_thrift_data,
         version_data,
     )
 
 
-PROTOCOL_VERSION = "2024-11-05"
+PROTOCOL_VERSION = "2025-06-18"
+SUPPORTED_PROTOCOL_VERSIONS = {"2025-06-18", "2025-03-26", "2024-11-05"}
 SERVER_NAME = "agent-governor"
 SERVER_TITLE = "Agent Governor"
 SERVER_VERSION = PACKAGE_VERSION
@@ -284,8 +289,8 @@ def handle_governor_version(args: Dict[str, Any], root: Path) -> Dict[str, Any]:
 
 
 def handle_governor_list_profiles(args: Dict[str, Any], root: Path) -> Dict[str, Any]:
-    del args, root
-    payload = list_profiles_data()
+    del args
+    payload = list_profiles_data(root)
     structured = {
         "profiles": payload["profiles"],
         "profile_details": payload["profile_details"],
@@ -308,6 +313,7 @@ def handle_governor_start_run(args: Dict[str, Any], root: Path) -> Dict[str, Any
         profile_name=profile,
         force=False,
         enforce_no_active=True,
+        allow_parallel=_optional_bool(args, "allow_parallel", default=False),
     )
     return text_result("Started governor run {0}.".format(payload["run_id"]), payload)
 
@@ -321,7 +327,7 @@ def handle_governor_record_event(args: Dict[str, Any], root: Path) -> Dict[str, 
             "Field 'data' must be an object.",
             details={"field": "data"},
         )
-    payload = record_event_data(root, kind=kind, data=data)
+    payload = record_event_data(root, kind=kind, data=data, run_id=_optional_string(args, "run_id", default="") or None)
     return text_result("Recorded event '{0}'.".format(kind), payload)
 
 
@@ -331,6 +337,7 @@ def handle_governor_record_tool_call(args: Dict[str, Any], root: Path) -> Dict[s
     success = _optional_bool(args, "success", default=True)
     tokens = _optional_int(args, "tokens", default=0)
     detail = _optional_string(args, "detail", default="")
+    input_hash = _optional_string(args, "input_hash", default="")
     payload = record_tool_call_data(
         root,
         tool=tool,
@@ -338,6 +345,8 @@ def handle_governor_record_tool_call(args: Dict[str, Any], root: Path) -> Dict[s
         success=success,
         tokens=tokens,
         detail=detail,
+        run_id=_optional_string(args, "run_id", default="") or None,
+        input_hash=input_hash,
     )
     return text_result("Recorded tool call '{0}'.".format(tool), payload)
 
@@ -353,6 +362,7 @@ def handle_governor_record_test(args: Dict[str, Any], root: Path) -> Dict[str, A
         exit_code=exit_code,
         duration_seconds=duration,
         summary=summary,
+        run_id=_optional_string(args, "run_id", default="") or None,
     )
     return text_result("Recorded test run for command '{0}'.".format(command), payload)
 
@@ -366,19 +376,28 @@ def handle_governor_patch_check(args: Dict[str, Any], root: Path) -> Dict[str, A
         include_diff=include_diff,
         diff_root=diff_root,
         diagnostic_tool="governor_patch_check",
+        run_id=_optional_string(args, "run_id", default="") or None,
     )
     return text_result(_diagnostic_text("governor_patch_check", payload), payload)
 
 
 def handle_governor_check_budget(args: Dict[str, Any], root: Path) -> Dict[str, Any]:
-    del args
-    payload = check_budget_data(root, diagnostic_tool="governor_check_budget")
+    payload = check_budget_data(
+        root,
+        diagnostic_tool="governor_check_budget",
+        run_id=_optional_string(args, "run_id", default="") or None,
+        record_check=_optional_bool(args, "record_check", default=True),
+    )
     return text_result(_diagnostic_text("governor_check_budget", payload), payload)
 
 
 def handle_governor_status(args: Dict[str, Any], root: Path) -> Dict[str, Any]:
-    del args
-    payload = status_data(root, diagnostic_tool="governor_status")
+    payload = status_data(
+        root,
+        diagnostic_tool="governor_status",
+        run_id=_optional_string(args, "run_id", default="") or None,
+        record_check=_optional_bool(args, "record_check", default=True),
+    )
     return text_result(_diagnostic_text("governor_status", payload), payload)
 
 
@@ -390,7 +409,14 @@ def handle_governor_finish_run(args: Dict[str, Any], root: Path) -> Dict[str, An
     if result is not None and not isinstance(result, str):
         raise GovernorServiceError("invalid_arguments", "Field 'result' must be a string.")
     final_summary = _optional_string(args, "final_summary", default="")
-    payload = finish_run_data(root, status=status, result=result, final_summary=final_summary)
+    payload = finish_run_data(
+        root,
+        status=status,
+        result=result,
+        final_summary=final_summary,
+        run_id=_optional_string(args, "run_id", default="") or None,
+        write_report=_optional_bool(args, "write_report", default=False),
+    )
     return text_result(
         "Finished governor run {0} with status '{1}'.".format(payload["run_id"], payload["status"]),
         payload,
@@ -409,6 +435,8 @@ def handle_governor_recent_runs(args: Dict[str, Any], root: Path) -> Dict[str, A
         limit=_optional_int(args, "limit", default=10),
         profile=_optional_string(args, "profile", default="") or None,
         status=_optional_string(args, "status", default="") or None,
+        offset=_optional_int(args, "offset", default=0),
+        session_id=_optional_string(args, "session_id", default="") or None,
     )
     return text_result("Loaded recent runs.", payload)
 
@@ -416,14 +444,14 @@ def handle_governor_recent_runs(args: Dict[str, Any], root: Path) -> Dict[str, A
 def handle_governor_get_run(args: Dict[str, Any], root: Path) -> Dict[str, Any]:
     run_id = _require_string(args, "run_id")
     include_events = _optional_bool(args, "include_events", default=False)
-    payload = get_run_data(root, run_id=run_id, include_events=include_events)
+    payload = get_run_data(root, run_id=run_id, include_events=include_events, events_limit=_optional_int(args, "events_limit", default=200))
     return text_result("Loaded run {0}.".format(run_id), payload)
 
 
 def handle_governor_search_runs(args: Dict[str, Any], root: Path) -> Dict[str, Any]:
     query = _require_string(args, "query")
     limit = _optional_int(args, "limit", default=10)
-    payload = search_runs_data(root, query=query, limit=limit)
+    payload = search_runs_data(root, query=query, limit=limit, offset=_optional_int(args, "offset", default=0))
     return text_result("Run search complete.", payload)
 
 
@@ -434,6 +462,7 @@ def handle_governor_recent_events(args: Dict[str, Any], root: Path) -> Dict[str,
         run_id=_optional_string(args, "run_id", default="") or None,
         namespace=_optional_string(args, "namespace", default="") or None,
         tool_name=_optional_string(args, "tool_name", default="") or None,
+        offset=_optional_int(args, "offset", default=0),
     )
     return text_result("Loaded recent events.", payload)
 
@@ -442,7 +471,7 @@ def handle_governor_search_events(args: Dict[str, Any], root: Path) -> Dict[str,
     query = _require_string(args, "query")
     limit = _optional_int(args, "limit", default=20)
     run_id = _optional_string(args, "run_id", default="") or None
-    payload = search_events_data(root, query=query, limit=limit, run_id=run_id)
+    payload = search_events_data(root, query=query, limit=limit, run_id=run_id, offset=_optional_int(args, "offset", default=0))
     return text_result("Event search complete.", payload)
 
 
@@ -460,9 +489,24 @@ def handle_governor_maintenance(args: Dict[str, Any], root: Path) -> Dict[str, A
         confirm=_optional_bool(args, "confirm", default=False),
         stale_after_minutes=_optional_int(args, "stale_after_minutes", default=120),
         prune_older_than_days=_optional_int(args, "prune_older_than_days", default=30),
+        prune_runs_older_than_days=_optional_int(args, "prune_runs_older_than_days", default=90),
         export_path=_optional_string(args, "export_path", default="") or None,
     )
     return text_result("Maintenance action completed.", payload)
+
+
+def handle_governor_sync_thrift(args: Dict[str, Any], root: Path) -> Dict[str, Any]:
+    payload = sync_thrift_data(
+        root,
+        run_id=_optional_string(args, "run_id", default="") or None,
+        thrift_sqlite=_optional_string(args, "thrift_sqlite", default="") or None,
+    )
+    return text_result("Thrift sync completed.", payload)
+
+
+def handle_governor_stats(args: Dict[str, Any], root: Path) -> Dict[str, Any]:
+    payload = stats_data(root, since_days=_optional_int(args, "since_days", default=30))
+    return text_result("Governor stats loaded.", payload)
 
 
 ToolHandler = Callable[[Dict[str, Any], Path], Dict[str, Any]]
@@ -488,6 +532,8 @@ ACTION_HANDLERS: Dict[str, ToolHandler] = {
     "search_events": handle_governor_search_events,
     "get_event": handle_governor_get_event,
     "maintenance": handle_governor_maintenance,
+    "sync_thrift": handle_governor_sync_thrift,
+    "stats": handle_governor_stats,
 }
 
 AVAILABLE_ACTIONS = tuple(ACTION_HANDLERS.keys())
@@ -533,7 +579,7 @@ GATEWAY_SCHEMA = _sanitize_gateway_schema(
                     "Required governor action name. Supported actions: doctor, version, list_profiles, "
                     "start_run, record_event, record_tool_call, record_test, patch_check, check_budget, "
                     "status, finish_run, reset_run, recent_runs, get_run, search_runs, recent_events, "
-                    "search_events, get_event, maintenance."
+                    "search_events, get_event, maintenance, sync_thrift, stats."
                 ),
             },
             "params": {
@@ -648,20 +694,19 @@ def handle_request(message: Dict[str, Any]) -> None:
 
     if method == "initialize":
         requested = params.get("protocolVersion") if isinstance(params, dict) else None
-        root = str(get_mcp_root())
+        version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
         ok(
             request_id,
             {
-                "protocolVersion": requested or PROTOCOL_VERSION,
+                "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "title": SERVER_TITLE, "version": SERVER_VERSION},
                 "instructions": (
                     "Use the governor gateway tool with actions such as start_run, "
                     "record_tool_call, record_test, patch_check, check_budget, status, finish_run, "
-                    "reset_run, recent_runs, get_run, search_runs, recent_events, search_events, get_event, maintenance. "
+                    "reset_run, recent_runs, get_run, search_runs, recent_events, search_events, get_event, maintenance, sync_thrift, stats. "
                     "Set AGENT_GOVERNOR_ROOT for workspace root and AGENT_GOVERNOR_STATE_DIR for state location."
                 ),
-                "root": root,
             },
         )
         return
@@ -689,6 +734,10 @@ def handle_request(message: Dict[str, Any]) -> None:
             return
         result = handle_tool_call(name, args)
         ok(request_id, result)
+        return
+
+    if method == "ping":
+        ok(request_id, {})
         return
 
     rpc_error(request_id, -32601, "Method not found: {0}".format(method))

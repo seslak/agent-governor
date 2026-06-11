@@ -26,3 +26,9 @@ Potential higher-level integrations:
   - expose additional guardrails as optional tools over time
 
 These integrations remain caller-driven. Agent Governor stays stdlib-only and deterministic.
+# Suite integration
+
+- Set `AGENT_SUITE_SESSION_ID` for Governor.
+- Set `THRIFT_SESSION_ID` to the same value for Thrift.
+- Use `sync_thrift` to import thrift telemetry into the active governor run for independent accounting.
+- `sync_thrift` bounds the `thrift_sqlite` tool argument to the governor root, while the `THRIFT_SQLITE_FILE` environment variable is treated as trusted user configuration and is not root-bounded.

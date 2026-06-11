@@ -6,7 +6,7 @@ from .patch_guard import PatchStats, PatchGuardResult, analyze_unified_diff, eva
 from .test_report import TestRun, TestSummary, make_test_run, summarize_tests
 from .policy import BudgetUsage, PolicyDecision, compute_budget_usage, evaluate_budget, evaluate_run
 
-__version__ = "0.5.1"
+__version__ = "0.8.2"
 
 __all__ = [
     "__version__",

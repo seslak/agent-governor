@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.8.2
+
+- C3: `sync_thrift` now warns when session filtering matches zero rows even though thrift events exist in the same time window.
+- D1/D2/D6: added explicit SQLite busy timeout, increased run-event sequence retry budget, and hardened profile-override cache invalidation with `(mtime, size)` signatures.
+- A1/A2/A3/C4: patch guard now handles quoted diff headers, counts `--`/`++` content lines correctly, prefers `git diff HEAD` with fallback, counts untracked files for patch budgets, and budget usage no longer treats plain-text search targets as files read.
+- A4: documented the trusted-env vs bounded-argument distinction for `sync_thrift` SQLite paths.
+
+## 0.8.1
+
+- Added read-only `status`/`check_budget` paths via `record_check=false` and CLI `--read-only`.
+- Added optional explicit `input_hash` support on `record_tool_call` to support downstream telemetry dedupe.
+
+## 0.8.0
+
+- Added `sync_thrift`, shared suite session ids, run summary reports, and `stats`.
+- Added custom profile overrides, optional `run_id` targeting, `allow_parallel`, and `max_run_minutes`.
+- Added run retention maintenance, SQL-side pruning/pagination, and bounded event loading.
+- Fixed export-path confinement, safe git diff flags, event sequence integrity, taxonomy drift, strict CLI JSON parsing, and MCP protocol/ping handling.
+
 ## 0.5.1
 
 - Added `maintenance_work` budget profile for repository/tooling hygiene workflows.

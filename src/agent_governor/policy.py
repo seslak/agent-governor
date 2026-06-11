@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 from .budget import BudgetProfile
 from .ledger import RunLedger
 from .patch_guard import PatchGuardResult, PatchStats
+from .taxonomy import looks_like_path
 from .test_report import TestSummary
+from .taxonomy import looks_like_edit, looks_like_execute, looks_like_file_read, namespace_and_action
 
 
 @dataclass
@@ -31,6 +34,7 @@ class BudgetUsage:
     patch_checks: int = 0
     edit_calls: int = 0
     execute_calls: int = 0
+    run_minutes: int = 0
 
 
 @dataclass
@@ -68,34 +72,11 @@ def _action_to_risk(action: str) -> str:
     return "medium"
 
 
-def _namespace_and_action(tool_name: str) -> Tuple[str, str]:
-    if "." in tool_name:
-        namespace, action = tool_name.split(".", 1)
-        return namespace.strip().lower(), action.strip().lower()
-
-    lowered = tool_name.strip().lower()
-    for prefix in ("thrift_", "mnemo_", "nexus_", "router_", "governor_"):
-        if lowered.startswith(prefix):
-            return prefix[:-1], lowered[len(prefix) :]
-    return "", lowered
-
-
-def _looks_like_file_read(action: str) -> bool:
-    return any(token in action for token in ("file_window", "read", "grep", "find", "search"))
-
-
-def _looks_like_edit(action: str) -> bool:
-    return any(token in action for token in ("edit", "patch", "write", "apply"))
-
-
-def _looks_like_execute(action: str) -> bool:
-    return any(token in action for token in ("exec", "shell", "command", "test", "run"))
-
-
 def compute_budget_usage(
     ledger: RunLedger,
     patch_stats: Optional[PatchStats] = None,
     test_summary: Optional[TestSummary] = None,
+    started_at: Optional[str] = None,
 ) -> BudgetUsage:
     """Compute run budget usage from ledger events and optional summaries."""
     usage = BudgetUsage(steps=len(ledger.events))
@@ -110,7 +91,7 @@ def compute_budget_usage(
         if kind == "tool_call":
             usage.tool_calls += 1
             tool_name = str(data.get("tool", ""))
-            namespace, action = _namespace_and_action(tool_name)
+            namespace, action = namespace_and_action(tool_name)
 
             if namespace == "thrift":
                 usage.thrift_calls += 1
@@ -124,17 +105,22 @@ def compute_budget_usage(
             if "rank" in action:
                 usage.rank_calls += 1
 
-            if _looks_like_file_read(action):
-                path = data.get("path") or data.get("target")
+            if looks_like_file_read(action):
+                path = data.get("path")
                 if path:
                     read_paths.add(str(path))
-            if _looks_like_edit(action):
+                else:
+                    target = data.get("target")
+                    if target and looks_like_path(str(target)):
+                        read_paths.add(str(target))
+            if looks_like_edit(action):
                 usage.edit_calls += 1
-            if _looks_like_execute(action):
+            if looks_like_execute(action, namespace):
                 usage.execute_calls += 1
 
+            raw_tokens = data.get("est_tokens", data.get("tokens", 0))
             try:
-                usage.est_tokens += int(data.get("tokens", 0))
+                usage.est_tokens += int(raw_tokens or 0)
             except (TypeError, ValueError):
                 pass
 
@@ -177,6 +163,19 @@ def compute_budget_usage(
     if test_summary is not None:
         usage.tests = int(test_summary.total_runs)
         usage.failed_tests = int(test_summary.failed_runs)
+
+    if started_at:
+        try:
+            raw = str(started_at).strip()
+            if raw.endswith("Z"):
+                started_dt = datetime.fromisoformat(raw[:-1] + "+00:00")
+            else:
+                started_dt = datetime.fromisoformat(raw)
+                if started_dt.tzinfo is None:
+                    started_dt = started_dt.replace(tzinfo=timezone.utc)
+            usage.run_minutes = max(0, int((datetime.now(timezone.utc) - started_dt).total_seconds() // 60))
+        except ValueError:
+            usage.run_minutes = 0
 
     return usage
 
@@ -237,6 +236,21 @@ def evaluate_budget(profile: BudgetProfile, usage: BudgetUsage) -> PolicyDecisio
     if profile.require_memory_write and usage.memory_writes == 0:
         warnings.append("Profile requires memory write but none was recorded.")
         action = _merge_action(action, "warn")
+
+    if profile.max_run_minutes > 0:
+        time_level = _metric_level(
+            usage.run_minutes,
+            profile.max_run_minutes,
+            profile.warn_threshold_pct,
+            profile.ask_user_threshold_pct,
+        )
+        if time_level == "stop":
+            time_level = "ask_confirmation"
+        action = _merge_action(action, time_level)
+        if time_level == "ask_confirmation":
+            warnings.append("run_minutes exceeds budget ({0}>{1}).".format(usage.run_minutes, profile.max_run_minutes))
+        elif time_level == "warn":
+            warnings.append("run_minutes is near budget warn-threshold ({0}/{1}).".format(usage.run_minutes, profile.max_run_minutes))
 
     if not profile.allow_edit and (
         usage.files_changed > 0
